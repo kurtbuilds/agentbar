@@ -1,0 +1,17 @@
+[package]
+name = "agentbar-cli"
+description = "tokei-style CLI for AgentBar token usage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "agentbar"
+path = "src/main.rs"
+
+[dependencies]
+agentbar-core.workspace = true
+
+[lints]
+workspace = true
