@@ -5,6 +5,7 @@
 //! The store is the permanent archive: events are only removed by an explicit
 //! [`Store::delete_source_data`].
 
+mod cursor;
 mod migrations;
 
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
@@ -12,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use cursor::FileCursor;
 pub use migrations::SCHEMA_VERSION;
 
 /// How long a connection waits on a locked database before failing.
