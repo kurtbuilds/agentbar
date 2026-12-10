@@ -72,6 +72,9 @@ Total: 2 + 15 + 8 = 25 PRs.
 ## Mechanics
 - **Stacking:** plain git plus `gh pr create --base <parent-branch>`. Each PR description links its parent and child and lists the whole stack.
 - **Agents:** subagents A, B and C each work in their own git worktree and push only their own branch prefix (`a*`, `b*`, `c*`).
-- **Merging:** the user merges; agents never do. Merge bottom-up. After a parent merges, the agent rebases the children (`git rebase --onto main <old-parent>`) and force-pushes them with lease.
+- **Merging:** the user merges; agents never do. Merge bottom-up, squash. **Order matters**, because GitHub closes a PR whose base branch is deleted:
+  1. `gh pr edit <child> --base main` (retarget the child first)
+  2. merge the parent (squash) and delete its branch
+  3. `git rebase --onto origin/main <old-parent-tip> <child>`, then `git push --force-with-lease`
 - **CI:** every PR must pass CI before review is requested. App PRs build with `xcodebuild` on the macos runner.
 - **Fixtures:** every fixture is scrubbed: no prompts or outputs, synthetic paths, and only the numeric usage fields kept from real samples.
