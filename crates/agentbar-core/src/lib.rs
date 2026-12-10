@@ -14,6 +14,7 @@ pub mod model;
 pub mod parser;
 pub mod pricing;
 pub mod query;
+pub mod sources;
 pub mod store;
 pub mod time;
 
