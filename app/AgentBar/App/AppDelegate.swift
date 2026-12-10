@@ -1,0 +1,155 @@
+import AppKit
+import SwiftUI
+
+/// Entry point. AgentBar is an `LSUIElement` app: it lives in the menu bar and only shows a
+/// Dock icon (`.regular` activation policy) while one of its windows is open.
+@main
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    private static var shared: AppDelegate?
+
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        shared = delegate
+        app.delegate = delegate
+        app.run()
+    }
+
+    let model: AppModel
+    private var statusItem: NSStatusItem!
+    private var mainWindow: NSWindow?
+    private var settingsWindow: NSWindow?
+
+    override init() {
+        let scenario = MockScenario.fromEnvironment()
+        model = AppModel(provider: MockUsageProvider(scenario: scenario), mockScenario: scenario)
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        NSApp.mainMenu = MainMenu.build(target: self)
+        setUpStatusItem()
+        Task { await model.reload() }
+
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
+
+        if ProcessInfo.processInfo.environment["AGENTBAR_OPEN_WINDOW"] == "1"
+            || UserDefaults.standard.bool(forKey: "AgentBarOpenWindow")
+        {
+            showMainWindow(nil)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag { showMainWindow(nil) }
+        return true
+    }
+
+    // MARK: - Status item
+
+    private func setUpStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        guard let button = statusItem.button else { return }
+        let image = NSImage(systemSymbolName: "circle.dashed", accessibilityDescription: "AgentBar")
+        image?.isTemplate = true
+        button.image = image
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        button.toolTip = "AgentBar"
+    }
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        if isRightClick {
+            let menu = statusMenu()
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
+        } else {
+            showMainWindow(nil)
+        }
+    }
+
+    private func statusMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Open AgentBar", action: #selector(showMainWindow(_:)), keyEquivalent: "").target = self
+        let refresh = menu.addItem(withTitle: model.isRefreshing ? "Refreshing…" : "Refresh Now", action: #selector(refreshNow(_:)), keyEquivalent: "")
+        refresh.target = self
+        refresh.isEnabled = !model.isRefreshing
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quit AgentBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        return menu
+    }
+
+    // MARK: - Actions
+
+    @objc func showMainWindow(_ sender: Any?) {
+        let window = mainWindow ?? makeMainWindow()
+        mainWindow = window
+        present(window)
+    }
+
+    @objc func showSettings(_ sender: Any?) {
+        let window = settingsWindow ?? makeSettingsWindow()
+        settingsWindow = window
+        present(window)
+    }
+
+    @objc func refreshNow(_ sender: Any?) {
+        Task { await model.refresh() }
+    }
+
+    private func present(_ window: NSWindow) {
+        NSApp.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate()
+    }
+
+    // MARK: - Windows
+
+    private func makeMainWindow() -> NSWindow {
+        let hosting = NSHostingController(rootView: MainView().environment(model))
+        hosting.sceneBridgingOptions = [.toolbars, .title]
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
+        window.title = "AgentBar"
+        window.isReleasedWhenClosed = false
+        window.toolbarStyle = .unified
+        window.contentMinSize = NSSize(width: 760, height: 520)
+        window.setContentSize(NSSize(width: 1040, height: 760))
+        window.center()
+        window.setFrameAutosaveName("MainWindow")
+        return window
+    }
+
+    private func makeSettingsWindow() -> NSWindow {
+        let hosting = NSHostingController(rootView: SettingsView().environment(model))
+        hosting.sizingOptions = [.preferredContentSize]
+        let window = NSWindow(contentViewController: hosting)
+        window.styleMask = [.titled, .closable]
+        window.title = "Settings"
+        window.isReleasedWhenClosed = false
+        window.center()
+        window.setFrameAutosaveName("SettingsWindow")
+        return window
+    }
+
+    /// Drops back to menu-bar-only once the last of our windows closes.
+    @objc private func windowWillClose(_ note: Notification) {
+        guard let closing = note.object as? NSWindow else { return }
+        let ours = [mainWindow, settingsWindow].compactMap { $0 }
+        guard ours.contains(closing) else { return }
+        let stillOpen = ours.contains { $0 !== closing && $0.isVisible }
+        if !stillOpen {
+            // Defer so AppKit finishes closing before the Dock icon goes away.
+            DispatchQueue.main.async {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
+}
