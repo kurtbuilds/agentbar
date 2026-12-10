@@ -10,6 +10,7 @@
 
 use crate::model::SourceKind;
 use crate::parser::{Env, FileKind, ParseError, Resume, SourceParser};
+use crate::pricing::Pricing;
 use crate::store::{EventRecord, FileCursor, Store, StoreError};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -57,6 +58,8 @@ pub struct IngestReport {
     /// One entry per *enabled* source that has a registered parser, in
     /// [`SourceKind`] order. Disabled sources are not scanned at all.
     pub sources: Vec<SourceIngestReport>,
+    /// Events whose `cost_usd` was (re)computed after this run.
+    pub events_repriced: u64,
     pub started_ms: i64,
     pub finished_ms: i64,
 }
@@ -110,12 +113,14 @@ pub struct Engine {
     store: Store,
     parsers: Vec<Box<dyn SourceParser>>,
     env: Env,
+    pricing: Pricing,
 }
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
             .field("store", &self.store)
+            .field("pricing", &self.pricing)
             .field(
                 "parsers",
                 &self.parsers.iter().map(|p| p.kind()).collect::<Vec<_>>(),
@@ -250,7 +255,25 @@ impl Engine {
             store,
             parsers,
             env,
+            pricing: Pricing::bundled(),
         }
+    }
+
+    /// Replace the price table (e.g. after a models.dev refresh) and
+    /// recompute stored costs that were priced with a different table.
+    pub fn set_pricing(&mut self, pricing: Pricing) -> Result<u64, StoreError> {
+        self.pricing = pricing;
+        self.reprice()
+    }
+
+    pub fn pricing(&self) -> &Pricing {
+        &self.pricing
+    }
+
+    /// Price every event not yet priced with the current table. Cheap when
+    /// nothing changed; [`Engine::ingest`] calls it after each run.
+    pub fn reprice(&self) -> Result<u64, StoreError> {
+        self.store.reprice(&self.pricing)
     }
 
     pub fn store(&self) -> &Store {
@@ -341,6 +364,7 @@ impl Engine {
             }
             report.sources.push(sr);
         }
+        report.events_repriced = self.reprice()?;
         report.finished_ms = now_ms();
         self.store
             .set_meta("last_ingest", &report.finished_ms.to_string())?;

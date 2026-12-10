@@ -7,6 +7,7 @@
 
 mod cursor;
 mod migrations;
+mod reprice;
 
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use rusqlite::{Connection, OptionalExtension, Row, params};

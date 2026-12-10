@@ -193,6 +193,18 @@ fn parses_new_files_then_skips_unchanged() {
     assert_eq!(s.roots_found, vec![fx.root()]);
     assert_eq!(e.store().event_count(None).unwrap(), 3);
     assert_eq!(fx.take_calls().len(), 2);
+    // Every new event is priced right after the run (the fake model is
+    // unknown, so the cost is NULL but stamped with the table version).
+    assert_eq!(r.events_repriced, 3);
+    let k1 = e
+        .store()
+        .get_event(SourceKind::Claude, "k1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (k1.cost_usd, k1.price_version),
+        (None, Some(e.pricing().version()))
+    );
 
     let r = e.ingest().unwrap();
     let s = source_report(&r);
