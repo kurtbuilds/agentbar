@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/agentbar-core", "crates/agentbar-cli", "crates/agentbar-ffi"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "MIT"
+repository = "https://github.com/kurtbuilds/agentbar"
+
+[workspace.dependencies]
+agentbar-core = { path = "crates/agentbar-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+thiserror = "2"
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

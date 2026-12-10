@@ -1,0 +1,16 @@
+[package]
+name = "agentbar-ffi"
+description = "UniFFI bindings exposing agentbar-core to the macOS app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["lib", "staticlib"]
+
+[dependencies]
+agentbar-core.workspace = true
+
+[lints]
+workspace = true
