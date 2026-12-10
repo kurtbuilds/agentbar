@@ -29,7 +29,7 @@ The stacks are independent because **F2 freezes the contracts**: the shared Rust
 | PR | Contents |
 |---|---|
 | A1 `a1-store` | SQLite schema and migrations (`rusqlite`, bundled, WAL), `usage_event` upsert with per-field MAX merge, `source`, `setting` and `meta` tables. Tests with an in-memory DB. |
-| A2 `a2-ingest` | Ingest engine: walks parser roots, keeps `file_cursor` (size, mtime, inode, offset, parser_version), decides between incremental and full reparse, advisory file lock, keeps events from vanished files, honors `source.enabled`. Tested with a fake parser. |
+| A2 `a2-ingest` | Ingest engine: walks parser roots, keeps `file_cursor` (size, mtime, inode, offset, parser_version), decides between incremental and full reparse, advisory file lock, keeps events from vanished files, honors `source.enabled`, resolves `cwd` → project (nearest `.git` ancestor, cached). Tested with a fake parser. |
 | A3 `a3-pricing` | Bundled models.dev subset (`include_str!`), alias table, cost formula including cache tiers and long-context tiers, `cost_usd = NULL` for unknown models, recompute on `price_version` bump. No network yet. |
 | A4 `a4-queries` | Aggregations: summary, daily, weekly, weekday averages over active days, heatmap (5 levels), projects; rollover hour and timezone applied at query time; DST tests. |
 | A5 `a5-gauge` | Baseline selection (weekday over 4 weeks → trailing 7 days → time of day), active-day averaging, lap fill, the tokens-mode metric. Calendar-simulation tests. |
@@ -38,7 +38,7 @@ The stacks are independent because **F2 freezes the contracts**: the shared Rust
 
 | PR | Contents |
 |---|---|
-| B1 `b1-claude` | Claude Code parser: root discovery (including Claude Desktop paths and `CLAUDE_CONFIG_DIR`), `message.id:requestId` dedup key, field mapping, 5m and 1h cache writes, cwd → project resolution helper. Scrubbed fixtures. |
+| B1 `b1-claude` | Claude Code parser: root discovery (including Claude Desktop paths and `CLAUDE_CONFIG_DIR`), `message.id:requestId` dedup key, field mapping, 5m and 1h cache writes. Emits `cwd`; project resolution is A2's job. Scrubbed fixtures. |
 | B2 `b2-codex` | Codex parser: `session_meta`/`turn_context` state carried in the cursor, `last_token_usage` deltas, `session:total` dedup key, ≥98% heuristic for out-of-order totals, reasoning and cached-input split, `.jsonl.zst` support. Fixtures include a session present in both `sessions/` and `archived_sessions/`. |
 | B3 `b3-protobuf` | A minimal protobuf wire-format reader (varint, length-delimited, field lookup). Fuzz-ish tests. |
 | B4 `b4-antigravity` | Antigravity parser ported from tokscale `antigravity_cli.rs`: read-only SQLite open, the three schema variants, model alias recovery, workspace URIs. Ports tokscale's tests with attribution. |
@@ -72,6 +72,9 @@ Total: 2 + 15 + 8 = 25 PRs.
 ## Mechanics
 - **Stacking:** plain git plus `gh pr create --base <parent-branch>`. Each PR description links its parent and child and lists the whole stack.
 - **Agents:** subagents A, B and C each work in their own git worktree and push only their own branch prefix (`a*`, `b*`, `c*`).
-- **Merging:** the user merges; agents never do. Merge bottom-up. After a parent merges, the agent rebases the children (`git rebase --onto main <old-parent>`) and force-pushes them with lease.
+- **Merging:** the user merges; agents never do. Merge bottom-up, squash. **Order matters**, because GitHub closes a PR whose base branch is deleted:
+  1. `gh pr edit <child> --base main` (retarget the child first)
+  2. merge the parent (squash) and delete its branch
+  3. `git rebase --onto origin/main <old-parent-tip> <child>`, then `git push --force-with-lease`
 - **CI:** every PR must pass CI before review is requested. App PRs build with `xcodebuild` on the macos runner.
 - **Fixtures:** every fixture is scrubbed: no prompts or outputs, synthetic paths, and only the numeric usage fields kept from real samples.

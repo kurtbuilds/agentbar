@@ -1,4 +1,21 @@
 //! AgentBar core: discovers local AI coding-agent logs, parses token usage,
 //! archives it in SQLite, prices it and aggregates it for the CLI and app.
 //!
-//! See `SPEC.md` at the repository root for the design.
+//! Module ownership (see PLAN.md):
+//! - [`model`], [`parser`], [`time`], [`query`] — shared contracts (F2). Changes
+//!   here affect every stack; keep them additive.
+//! - `sources::*` — one parser per provider (Stack B).
+//! - `store`, `ingest`, `pricing`, `aggregate`, `gauge` — engine (Stack A).
+
+pub mod model;
+pub mod parser;
+pub mod query;
+pub mod time;
+
+pub use model::{SourceKind, TokenBreakdown, UsageEvent};
+pub use parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
+pub use query::{
+    Amount, DateRange, DayPoint, Filter, Gauge, GaugeMode, HeatCell, Metric, ProjectRow,
+    SourceAmount, Summary, WeekPoint, WeekdayPoint,
+};
+pub use time::DayBoundary;
