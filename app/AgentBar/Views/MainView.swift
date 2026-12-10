@@ -29,6 +29,7 @@ struct MainView: View {
             }
             MainToolbar()
         }
+        .sheet(isPresented: $model.showOnboarding) { OnboardingView() }
         .task(id: TaskKey(selection: model.selection, revision: model.revision)) {
             since = try? await model.provider.summary(UsageQuery(source: model.selection.source)).firstEvent
         }

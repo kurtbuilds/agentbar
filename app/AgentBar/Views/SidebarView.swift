@@ -8,14 +8,17 @@ struct SidebarView: View {
         List(selection: $model.selection) {
             row(.overall, title: "Overall", symbol: AppStyle.overallSymbol, tint: .secondary,
                 amount: model.todayBySource.values.reduce(.zero, +))
-            Section("Sources") {
-                ForEach(model.enabledSources) { s in
-                    row(.source(s.source), title: s.displayName, symbol: s.source.symbol, tint: s.source.color,
-                        amount: model.todayBySource[s.source] ?? .zero)
+            if !model.enabledSources.isEmpty {
+                Section("Sources") {
+                    ForEach(model.enabledSources) { s in
+                        row(.source(s.source), title: s.displayName, symbol: s.source.symbol, tint: s.source.color,
+                            amount: model.todayBySource[s.source] ?? .zero)
+                    }
                 }
             }
         }
         .listStyle(.sidebar)
+        .safeAreaInset(edge: .bottom) { NewSourceFooter() }
     }
 
     private func row(_ item: SidebarItem, title: String, symbol: String, tint: Color, amount: UsageAmount) -> some View {

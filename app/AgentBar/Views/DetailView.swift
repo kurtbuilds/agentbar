@@ -7,10 +7,30 @@ struct DetailView: View {
 
     @State private var summary: UsageSummary = .empty
     @State private var baseline: TodayBaseline?
+    @State private var loaded = false
 
     var body: some View {
+        Group {
+            if loaded && item == .overall && summary.allTime.isZero {
+                EmptyStateView()
+            } else {
+                dashboard
+            }
+        }
+        .background(.background)
+        .task(id: Key(item: item, unit: model.unit, revision: model.revision)) {
+            summary = (try? await model.provider.summary(UsageQuery(source: item.source))) ?? .empty
+            baseline = await TodayBaseline.load(for: item, model: model)
+            loaded = true
+        }
+    }
+
+    private var dashboard: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                if item.source != .codex && item.source != .antigravity && RetentionTip.applies(model) {
+                    RetentionTip()
+                }
                 SummaryCards(summary: summary, baseline: baseline)
                 WeekdayChart(item: item, baseline: baseline?.baseline)
                 WeeklyChart(item: item)
@@ -19,11 +39,6 @@ struct DetailView: View {
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .background(.background)
-        .task(id: Key(item: item, unit: model.unit, revision: model.revision)) {
-            summary = (try? await model.provider.summary(UsageQuery(source: item.source))) ?? .empty
-            baseline = await TodayBaseline.load(for: item, model: model)
         }
     }
 

@@ -73,6 +73,12 @@ final class AppModel {
 
     var selection: SidebarItem = .overall
 
+    private(set) var settings = AppSettings()
+    /// Presents the first-launch source opt-in sheet.
+    var showOnboarding = false
+    /// Set by the app delegate; opens the Settings window.
+    var openSettings: (() -> Void)?
+
     private(set) var gauge: GaugeState?
     private(set) var sources: [SourceStatus] = []
     /// Today's usage per enabled source, for the sidebar badges.
@@ -86,6 +92,7 @@ final class AppModel {
     enum Keys {
         static let unit = "displayUnit"
         static let range = "usageRange"
+        static let didOnboard = "didCompleteOnboarding"
     }
 
     init(provider: any UsageProvider, mockScenario: MockScenario = .normal) {
@@ -94,6 +101,8 @@ final class AppModel {
         let defaults = UserDefaults.standard
         self.unit = defaults.string(forKey: Keys.unit).flatMap(DisplayUnit.init(rawValue:)) ?? .cost
         self.range = defaults.string(forKey: Keys.range).flatMap(UsageRange.init(rawValue:)) ?? .threeMonths
+        self.showOnboarding = (!defaults.bool(forKey: Keys.didOnboard) || mockScenario.forcesOnboarding)
+            && !defaults.bool(forKey: "AgentBarSkipOnboarding")  // debug
         // Debug: `-AgentBarSelect codex` preselects a sidebar row (for screenshots).
         if let id = defaults.string(forKey: "AgentBarSelect").flatMap(SourceID.init(rawValue:)) {
             self.selection = .source(id)
@@ -133,10 +142,52 @@ final class AppModel {
 
     /// Reloads cached state without ingesting.
     func reload() async {
+        await loadSettings()
         await reloadSources()
         await reloadGauge()
         await reloadBadges()
         revision += 1
+    }
+
+    // MARK: Sources and settings
+
+    /// Finishes onboarding: applies the chosen sources, then runs the first ingest.
+    func completeOnboarding(enabled: [SourceID: Bool]) async {
+        for (source, on) in enabled {
+            try? await provider.setSourceEnabled(source, enabled: on)
+        }
+        UserDefaults.standard.set(true, forKey: Keys.didOnboard)
+        showOnboarding = false
+        await refresh()
+    }
+
+    func setSourceEnabled(_ source: SourceID, _ on: Bool) async {
+        do { try await provider.setSourceEnabled(source, enabled: on) } catch { lastError = error.localizedDescription }
+        // Turning a source on ingests it; turning it off just hides it.
+        if on { await refresh() } else { await reload() }
+    }
+
+    func renameSource(_ source: SourceID, to name: String) async {
+        do { try await provider.renameSource(source, to: name) } catch { lastError = error.localizedDescription }
+        await reloadSources()
+    }
+
+    func deleteSourceData(_ source: SourceID) async {
+        do { try await provider.deleteSourceData(source) } catch { lastError = error.localizedDescription }
+        await reload()
+    }
+
+    func loadSettings() async {
+        if let s = try? await provider.settings() { settings = s }
+    }
+
+    func updateSettings(_ change: (inout AppSettings) -> Void) async {
+        var s = settings
+        change(&s)
+        let rolloverChanged = s.rolloverHour != settings.rolloverHour
+        settings = s
+        do { try await provider.updateSettings(s) } catch { lastError = error.localizedDescription }
+        if rolloverChanged { await reload() }
     }
 
     func reloadGauge() async {
