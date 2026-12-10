@@ -5,18 +5,30 @@ struct DetailView: View {
     @Environment(AppModel.self) private var model
     let item: SidebarItem
 
-    private var query: UsageQuery { UsageQuery(source: item.source) }
+    @State private var summary: UsageSummary = .empty
+    @State private var baseline: TodayBaseline?
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 20) {
-                Text("Dashboard sections arrive in the next PRs.")
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 16) {
+                SummaryCards(summary: summary, baseline: baseline)
+                WeekdayChart(item: item, baseline: baseline?.baseline)
+                WeeklyChart(item: item)
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .background(.background)
+        .task(id: Key(item: item, unit: model.unit, revision: model.revision)) {
+            summary = (try? await model.provider.summary(UsageQuery(source: item.source))) ?? .empty
+            baseline = await TodayBaseline.load(for: item, model: model)
+        }
+    }
+
+    private struct Key: Hashable {
+        var item: SidebarItem
+        var unit: DisplayUnit
+        var revision: Int
     }
 }
 
