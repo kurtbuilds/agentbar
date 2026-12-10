@@ -4,13 +4,14 @@
 //! files they read, and they never touch AgentBar's own database.
 
 pub mod claude;
+pub mod codex;
 mod util;
 
 use crate::parser::SourceParser;
 
 /// Every built-in parser, one per [`crate::SourceKind`].
 pub fn all_parsers() -> Vec<Box<dyn SourceParser>> {
-    vec![Box::new(claude::ClaudeParser)]
+    vec![Box::new(claude::ClaudeParser), Box::new(codex::CodexParser)]
 }
 
 #[cfg(test)]
