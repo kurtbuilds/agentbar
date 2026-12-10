@@ -1,0 +1,10 @@
+/target
+**/*.rs.bk
+.DS_Store
+/app/build
+/app/*.xcodeproj
+/app/Generated
+/app/AgentBarCore.xcframework
+xcuserdata/
+*.xcuserstate
+.claude/settings.local.json
