@@ -29,7 +29,7 @@ The stacks are independent because **F2 freezes the contracts**: the shared Rust
 | PR | Contents |
 |---|---|
 | A1 `a1-store` | SQLite schema and migrations (`rusqlite`, bundled, WAL), `usage_event` upsert with per-field MAX merge, `source`, `setting` and `meta` tables. Tests with an in-memory DB. |
-| A2 `a2-ingest` | Ingest engine: walks parser roots, keeps `file_cursor` (size, mtime, inode, offset, parser_version), decides between incremental and full reparse, advisory file lock, keeps events from vanished files, honors `source.enabled`. Tested with a fake parser. |
+| A2 `a2-ingest` | Ingest engine: walks parser roots, keeps `file_cursor` (size, mtime, inode, offset, parser_version), decides between incremental and full reparse, advisory file lock, keeps events from vanished files, honors `source.enabled`, resolves `cwd` → project (nearest `.git` ancestor, cached). Tested with a fake parser. |
 | A3 `a3-pricing` | Bundled models.dev subset (`include_str!`), alias table, cost formula including cache tiers and long-context tiers, `cost_usd = NULL` for unknown models, recompute on `price_version` bump. No network yet. |
 | A4 `a4-queries` | Aggregations: summary, daily, weekly, weekday averages over active days, heatmap (5 levels), projects; rollover hour and timezone applied at query time; DST tests. |
 | A5 `a5-gauge` | Baseline selection (weekday over 4 weeks → trailing 7 days → time of day), active-day averaging, lap fill, the tokens-mode metric. Calendar-simulation tests. |
@@ -38,7 +38,7 @@ The stacks are independent because **F2 freezes the contracts**: the shared Rust
 
 | PR | Contents |
 |---|---|
-| B1 `b1-claude` | Claude Code parser: root discovery (including Claude Desktop paths and `CLAUDE_CONFIG_DIR`), `message.id:requestId` dedup key, field mapping, 5m and 1h cache writes, cwd → project resolution helper. Scrubbed fixtures. |
+| B1 `b1-claude` | Claude Code parser: root discovery (including Claude Desktop paths and `CLAUDE_CONFIG_DIR`), `message.id:requestId` dedup key, field mapping, 5m and 1h cache writes. Emits `cwd`; project resolution is A2's job. Scrubbed fixtures. |
 | B2 `b2-codex` | Codex parser: `session_meta`/`turn_context` state carried in the cursor, `last_token_usage` deltas, `session:total` dedup key, ≥98% heuristic for out-of-order totals, reasoning and cached-input split, `.jsonl.zst` support. Fixtures include a session present in both `sessions/` and `archived_sessions/`. |
 | B3 `b3-protobuf` | A minimal protobuf wire-format reader (varint, length-delimited, field lookup). Fuzz-ish tests. |
 | B4 `b4-antigravity` | Antigravity parser ported from tokscale `antigravity_cli.rs`: read-only SQLite open, the three schema variants, model alias recovery, workspace URIs. Ports tokscale's tests with attribution. |
