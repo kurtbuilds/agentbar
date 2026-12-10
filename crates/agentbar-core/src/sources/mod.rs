@@ -3,6 +3,7 @@
 //! Parsers are pure readers: they never write to, lock or otherwise modify the
 //! files they read, and they never touch AgentBar's own database.
 
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 pub mod protobuf;
@@ -12,7 +13,11 @@ use crate::parser::SourceParser;
 
 /// Every built-in parser, one per [`crate::SourceKind`].
 pub fn all_parsers() -> Vec<Box<dyn SourceParser>> {
-    vec![Box::new(claude::ClaudeParser), Box::new(codex::CodexParser)]
+    vec![
+        Box::new(claude::ClaudeParser),
+        Box::new(codex::CodexParser),
+        Box::new(antigravity::AntigravityParser),
+    ]
 }
 
 #[cfg(test)]
