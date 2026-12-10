@@ -1,6 +1,56 @@
 import Foundation
 import Observation
 
+/// A sidebar row.
+enum SidebarItem: Hashable, Sendable {
+    case overall
+    case source(SourceID)
+
+    var source: SourceID? {
+        if case .source(let s) = self { return s }
+        return nil
+    }
+}
+
+/// The range used by range-dependent sections (day of week, projects).
+enum UsageRange: String, CaseIterable, Identifiable, Sendable {
+    case fourWeeks
+    case threeMonths
+    case year
+    case all
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .fourWeeks: "Last 4 Weeks"
+        case .threeMonths: "Last 3 Months"
+        case .year: "Last Year"
+        case .all: "All Time"
+        }
+    }
+
+    var shortTitle: String {
+        switch self {
+        case .fourWeeks: "4w"
+        case .threeMonths: "3m"
+        case .year: "1y"
+        case .all: "All"
+        }
+    }
+
+    /// Inclusive day range ending today (excluding nothing; the gauge does its own exclusions).
+    func dayRange(today: Date, calendar: Calendar = .current) -> DayRange {
+        let since: Date? = switch self {
+        case .fourWeeks: calendar.date(byAdding: .day, value: -27, to: today)
+        case .threeMonths: calendar.date(byAdding: .month, value: -3, to: today)
+        case .year: calendar.date(byAdding: .year, value: -1, to: today)
+        case .all: nil
+        }
+        return DayRange(since: since, until: nil)
+    }
+}
+
 /// App-wide state shared by the status item and every window.
 @MainActor
 @Observable
@@ -16,8 +66,17 @@ final class AppModel {
         }
     }
 
+    /// Range for range-dependent sections; persisted.
+    var range: UsageRange {
+        didSet { UserDefaults.standard.set(range.rawValue, forKey: Keys.range) }
+    }
+
+    var selection: SidebarItem = .overall
+
     private(set) var gauge: GaugeState?
     private(set) var sources: [SourceStatus] = []
+    /// Today's usage per enabled source, for the sidebar badges.
+    private(set) var todayBySource: [SourceID: UsageAmount] = [:]
     private(set) var isRefreshing = false
     private(set) var lastRefresh: Date?
     private(set) var lastError: String?
@@ -26,12 +85,15 @@ final class AppModel {
 
     enum Keys {
         static let unit = "displayUnit"
+        static let range = "usageRange"
     }
 
     init(provider: any UsageProvider, mockScenario: MockScenario = .normal) {
         self.provider = provider
         self.mockScenario = mockScenario
-        self.unit = UserDefaults.standard.string(forKey: Keys.unit).flatMap(DisplayUnit.init(rawValue:)) ?? .cost
+        let defaults = UserDefaults.standard
+        self.unit = defaults.string(forKey: Keys.unit).flatMap(DisplayUnit.init(rawValue:)) ?? .cost
+        self.range = defaults.string(forKey: Keys.range).flatMap(UsageRange.init(rawValue:)) ?? .threeMonths
     }
 
     var enabledSources: [SourceStatus] { sources.filter(\.enabled) }
@@ -39,6 +101,16 @@ final class AppModel {
     func displayName(_ source: SourceID) -> String {
         sources.first { $0.source == source }?.displayName ?? source.defaultName
     }
+
+    func title(for item: SidebarItem) -> String {
+        switch item {
+        case .overall: "Overall"
+        case .source(let s): displayName(s)
+        }
+    }
+
+    /// The logical day the gauge describes; falls back to the calendar day.
+    var today: Date { gauge?.day ?? Calendar.current.startOfDay(for: Date()) }
 
     /// Runs an incremental ingest, then reloads everything.
     func refresh() async {
@@ -59,6 +131,7 @@ final class AppModel {
     func reload() async {
         await reloadSources()
         await reloadGauge()
+        await reloadBadges()
         revision += 1
     }
 
@@ -67,6 +140,23 @@ final class AppModel {
     }
 
     func reloadSources() async {
-        do { sources = try await provider.sources() } catch { lastError = error.localizedDescription }
+        do {
+            sources = try await provider.sources()
+            if let s = selection.source, !enabledSources.contains(where: { $0.source == s }) {
+                selection = .overall
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    private func reloadBadges() async {
+        var out: [SourceID: UsageAmount] = [:]
+        for s in enabledSources {
+            if let summary = try? await provider.summary(UsageQuery(source: s.source)) {
+                out[s.source] = summary.today
+            }
+        }
+        todayBySource = out
     }
 }
