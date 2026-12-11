@@ -1,5 +1,6 @@
 //! Terminal output: color on/off, number formatting and tokei-style tables.
 
+use agentbar_core::Amount;
 use comfy_table::{Attribute, Cell, CellAlignment, Color, Table, presets};
 use owo_colors::OwoColorize;
 
@@ -65,12 +66,61 @@ pub fn usd(x: f64) -> String {
     format!("${}.{:02}", int(cents / 100), cents % 100)
 }
 
+/// Cost cell: `unpriced` when no token has a price, a `*` when some do not.
+pub fn cost(a: &Amount) -> String {
+    match (a.unpriced_tokens, a.tokens.total()) {
+        (u, t) if u > 0 && u == t => "unpriced".into(),
+        (u, _) if u > 0 => format!("{}*", usd(a.cost_usd)),
+        _ => usd(a.cost_usd),
+    }
+}
+
+/// Column headers matching [`amount_cells`] (after the label column).
+pub const AMOUNT_HEADER: [&str; 7] = [
+    "Input",
+    "Output",
+    "Reasoning",
+    "Cache Read",
+    "Cache Write",
+    "Total",
+    "Cost",
+];
+
+/// `label` then the token breakdown, total tokens and cost of `a`.
+pub fn amount_cells(label: String, a: &Amount) -> Vec<String> {
+    let t = &a.tokens;
+    vec![
+        label,
+        int(t.input),
+        int(t.output),
+        int(t.reasoning),
+        int(t.cache_read),
+        int(t.cache_write_5m.saturating_add(t.cache_write_1h)),
+        int(t.total()),
+        cost(a),
+    ]
+}
+
+/// The footnote for a `*` cost, or nothing.
+pub fn unpriced_note(style: Style, total: &Amount) -> String {
+    if total.unpriced_tokens == 0 {
+        return String::new();
+    }
+    let note = format!(
+        "* excludes {} tokens of models with no known price",
+        int(total.unpriced_tokens)
+    );
+    format!("{}\n", style.dim(&note))
+}
+
 /// A table row: a label then numeric columns.
 pub enum Line {
     /// A group heading with its totals (bold).
     Group(Vec<String>),
     /// An indented detail row.
     Item(Vec<String>),
+    /// A plain row (flat lists such as one row per day).
+    Row(Vec<String>),
     /// A separator line across the table.
     Rule,
     /// The grand total (bold, after a rule).
@@ -110,6 +160,10 @@ pub fn table(style: Style, header: &[&str], left: usize, lines: &[Line]) -> Stri
                 let mut cells = cells.clone();
                 cells[0] = format!(" {}", cells[0]);
                 t.add_row(cells);
+                rows += 1;
+            }
+            Line::Row(cells) => {
+                t.add_row(cells.clone());
                 rows += 1;
             }
             Line::Rule => rules.push(rows),

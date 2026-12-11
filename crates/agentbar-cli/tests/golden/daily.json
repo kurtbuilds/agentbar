@@ -1,0 +1,82 @@
+[
+  {
+    "day": "2026-11-01",
+    "amount": {
+      "cost_usd": 0.013519,
+      "tokens": {
+        "input": 90,
+        "output": 229,
+        "reasoning": 0,
+        "cache_read": 2600,
+        "cache_write_5m": 600,
+        "cache_write_1h": 300
+      },
+      "unpriced_tokens": 2,
+      "events": 6
+    }
+  },
+  {
+    "day": "2026-11-02",
+    "amount": {
+      "cost_usd": 0.0076300000000000005,
+      "tokens": {
+        "input": 504,
+        "output": 340,
+        "reasoning": 40,
+        "cache_read": 16800,
+        "cache_write_5m": 0,
+        "cache_write_1h": 0
+      },
+      "unpriced_tokens": 0,
+      "events": 2
+    }
+  },
+  {
+    "day": "2026-11-03",
+    "amount": {
+      "cost_usd": 0.01195,
+      "tokens": {
+        "input": 4000,
+        "output": 490,
+        "reasoning": 160,
+        "cache_read": 3600,
+        "cache_write_5m": 0,
+        "cache_write_1h": 0
+      },
+      "unpriced_tokens": 0,
+      "events": 5
+    }
+  },
+  {
+    "day": "2026-11-04",
+    "amount": {
+      "cost_usd": 0.027875,
+      "tokens": {
+        "input": 1200,
+        "output": 800,
+        "reasoning": 0,
+        "cache_read": 0,
+        "cache_write_5m": 300,
+        "cache_write_1h": 0
+      },
+      "unpriced_tokens": 0,
+      "events": 1
+    }
+  },
+  {
+    "day": "2026-11-05",
+    "amount": {
+      "cost_usd": 0.0,
+      "tokens": {
+        "input": 0,
+        "output": 0,
+        "reasoning": 0,
+        "cache_read": 0,
+        "cache_write_5m": 0,
+        "cache_write_1h": 0
+      },
+      "unpriced_tokens": 0,
+      "events": 0
+    }
+  }
+]

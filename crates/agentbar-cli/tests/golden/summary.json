@@ -1,0 +1,207 @@
+{
+  "range": {
+    "since": null,
+    "until": null
+  },
+  "source": null,
+  "sources": [
+    {
+      "source": "claude",
+      "name": "Claude Code",
+      "amount": {
+        "cost_usd": 0.014939000000000001,
+        "tokens": {
+          "input": 94,
+          "output": 269,
+          "reasoning": 0,
+          "cache_read": 3400,
+          "cache_write_5m": 600,
+          "cache_write_1h": 300
+        },
+        "unpriced_tokens": 2,
+        "events": 7
+      },
+      "models": [
+        {
+          "model": "claude-opus-4-5-20251101",
+          "amount": {
+            "cost_usd": 0.01422,
+            "tokens": {
+              "input": 14,
+              "output": 230,
+              "reasoning": 0,
+              "cache_read": 3300,
+              "cache_write_5m": 600,
+              "cache_write_1h": 300
+            },
+            "unpriced_tokens": 0,
+            "events": 4
+          }
+        },
+        {
+          "model": "claude-opus-4-6",
+          "amount": {
+            "cost_usd": 0.00055,
+            "tokens": {
+              "input": 70,
+              "output": 8,
+              "reasoning": 0,
+              "cache_read": 0,
+              "cache_write_5m": 0,
+              "cache_write_1h": 0
+            },
+            "unpriced_tokens": 0,
+            "events": 1
+          }
+        },
+        {
+          "model": "claude-haiku-4-5",
+          "amount": {
+            "cost_usd": 0.000169,
+            "tokens": {
+              "input": 9,
+              "output": 30,
+              "reasoning": 0,
+              "cache_read": 100,
+              "cache_write_5m": 0,
+              "cache_write_1h": 0
+            },
+            "unpriced_tokens": 0,
+            "events": 1
+          }
+        },
+        {
+          "model": "claude-sonnet-4-5-20250929",
+          "amount": {
+            "cost_usd": 0.0,
+            "tokens": {
+              "input": 1,
+              "output": 1,
+              "reasoning": 0,
+              "cache_read": 0,
+              "cache_write_5m": 0,
+              "cache_write_1h": 0
+            },
+            "unpriced_tokens": 2,
+            "events": 1
+          }
+        }
+      ]
+    },
+    {
+      "source": "codex",
+      "name": "Codex",
+      "amount": {
+        "cost_usd": 0.011949999999999999,
+        "tokens": {
+          "input": 4000,
+          "output": 490,
+          "reasoning": 160,
+          "cache_read": 3600,
+          "cache_write_5m": 0,
+          "cache_write_1h": 0
+        },
+        "unpriced_tokens": 0,
+        "events": 5
+      },
+      "models": [
+        {
+          "model": "gpt-5-codex",
+          "amount": {
+            "cost_usd": 0.009,
+            "tokens": {
+              "input": 3000,
+              "output": 350,
+              "reasoning": 150,
+              "cache_read": 2000,
+              "cache_write_5m": 0,
+              "cache_write_1h": 0
+            },
+            "unpriced_tokens": 0,
+            "events": 3
+          }
+        },
+        {
+          "model": "gpt-5.1-codex-max",
+          "amount": {
+            "cost_usd": 0.0029500000000000004,
+            "tokens": {
+              "input": 1000,
+              "output": 140,
+              "reasoning": 10,
+              "cache_read": 1600,
+              "cache_write_5m": 0,
+              "cache_write_1h": 0
+            },
+            "unpriced_tokens": 0,
+            "events": 2
+          }
+        }
+      ]
+    },
+    {
+      "source": "antigravity",
+      "name": "Antigravity",
+      "amount": {
+        "cost_usd": 0.034085000000000004,
+        "tokens": {
+          "input": 1700,
+          "output": 1100,
+          "reasoning": 40,
+          "cache_read": 16000,
+          "cache_write_5m": 300,
+          "cache_write_1h": 0
+        },
+        "unpriced_tokens": 0,
+        "events": 2
+      },
+      "models": [
+        {
+          "model": "claude-opus-4-6",
+          "amount": {
+            "cost_usd": 0.027875,
+            "tokens": {
+              "input": 1200,
+              "output": 800,
+              "reasoning": 0,
+              "cache_read": 0,
+              "cache_write_5m": 300,
+              "cache_write_1h": 0
+            },
+            "unpriced_tokens": 0,
+            "events": 1
+          }
+        },
+        {
+          "model": "gemini-3.5-flash-high",
+          "amount": {
+            "cost_usd": 0.00621,
+            "tokens": {
+              "input": 500,
+              "output": 300,
+              "reasoning": 40,
+              "cache_read": 16000,
+              "cache_write_5m": 0,
+              "cache_write_1h": 0
+            },
+            "unpriced_tokens": 0,
+            "events": 1
+          }
+        }
+      ]
+    }
+  ],
+  "total": {
+    "cost_usd": 0.06097400000000001,
+    "tokens": {
+      "input": 5794,
+      "output": 1859,
+      "reasoning": 200,
+      "cache_read": 23000,
+      "cache_write_5m": 900,
+      "cache_write_1h": 300
+    },
+    "unpriced_tokens": 2,
+    "events": 14
+  }
+}

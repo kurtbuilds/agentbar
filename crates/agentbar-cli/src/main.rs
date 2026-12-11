@@ -1,12 +1,16 @@
 //! `agentbar`: the AgentBar CLI (SPEC §8). It shares the app's database.
 
 mod archive;
+mod gauge;
 mod ingest;
+mod reports;
 mod sources;
 mod style;
 mod summary;
 
-use agentbar_core::{DateRange, DayBoundary, Engine, Env, Filter, IngestError, SourceKind, Store};
+use agentbar_core::{
+    DateRange, DayBoundary, Engine, Env, Filter, IngestError, Metric, Reader, SourceKind, Store,
+};
 use chrono::{DateTime, NaiveDate, Utc};
 use chrono_tz::Tz;
 use clap::{Args, Parser, Subcommand};
@@ -35,15 +39,21 @@ struct Cli {
     now: Option<i64>,
     #[command(subcommand)]
     command: Option<Command>,
-    /// `agentbar [--since --until --source]` = `agentbar summary ...`
+    /// `agentbar [--since --until --source --json]` = `agentbar summary ...`
     #[command(flatten)]
-    summary: RangeArgs,
+    summary: ReportArgs,
 }
 
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Tokens and cost per source and model (the default command)
-    Summary(RangeArgs),
+    Summary(ReportArgs),
+    /// One row per logical day
+    Daily(ReportArgs),
+    /// One row per ISO week (Monday start), split by source
+    Weekly(ReportArgs),
+    /// Today against the baseline, as the menu bar ring shows it
+    Gauge(gauge::GaugeArgs),
     /// Detected log roots, file counts and event ranges per source
     Sources(sources::SourcesArgs),
     /// Scan the logs now
@@ -69,6 +79,16 @@ pub struct RangeArgs {
     source: Option<SourceKind>,
 }
 
+/// [`RangeArgs`] plus `--json`, for the report commands.
+#[derive(Debug, Clone, Default, PartialEq, Args)]
+pub struct ReportArgs {
+    #[command(flatten)]
+    range: RangeArgs,
+    /// Machine-readable output
+    #[arg(long)]
+    json: bool,
+}
+
 impl RangeArgs {
     pub fn filter(&self) -> Filter {
         Filter {
@@ -79,6 +99,20 @@ impl RangeArgs {
             source: self.source,
         }
     }
+
+    /// `All time`, `Since 2026-11-01`, ... plus the source, for headings.
+    pub fn label(&self) -> String {
+        let range = match (self.since, self.until) {
+            (None, None) => "All time".to_string(),
+            (Some(s), None) => format!("Since {s}"),
+            (None, Some(u)) => format!("Until {u}"),
+            (Some(s), Some(u)) => format!("{s} .. {u}"),
+        };
+        match self.source {
+            Some(k) => format!("{range}, {k} only"),
+            None => range,
+        }
+    }
 }
 
 pub fn parse_source(s: &str) -> Result<SourceKind, String> {
@@ -86,6 +120,14 @@ pub fn parse_source(s: &str) -> Result<SourceKind, String> {
         let ids: Vec<_> = SourceKind::ALL.iter().map(|k| k.id()).collect();
         format!("unknown source `{s}` (expected one of: {})", ids.join(", "))
     })
+}
+
+pub fn parse_metric(s: &str) -> Result<Metric, String> {
+    match s {
+        "cost" => Ok(Metric::Cost),
+        "tokens" => Ok(Metric::Tokens),
+        _ => Err(format!("unknown metric `{s}` (expected cost or tokens)")),
+    }
 }
 
 /// RFC 3339 (`2026-12-11T09:30:00-08:00`) or unix milliseconds.
@@ -121,6 +163,28 @@ pub struct Ctx {
 }
 
 impl Ctx {
+    pub fn reader(&self) -> Result<Reader, String> {
+        self.engine.reader().map_err(|e| e.to_string())
+    }
+
+    /// The source's (possibly renamed) display name.
+    pub fn source_name(&self, kind: SourceKind) -> Result<String, String> {
+        Ok(self
+            .engine
+            .store()
+            .source(kind)
+            .map_err(|e| e.to_string())?
+            .display_name)
+    }
+
+    /// Pretty JSON on stdout.
+    pub fn emit_json(&self, value: &impl serde::Serialize) -> Result<(), String> {
+        let mut s = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
+        s.push('\n');
+        emit(&s);
+        Ok(())
+    }
+
     /// Scan the logs (unless `--no-ingest`), warning instead of failing:
     /// a report on stored data is still useful.
     fn ingest_first(&self, no_ingest: bool) {
@@ -187,8 +251,8 @@ fn timezone(flag: Option<Tz>, env: &Env) -> Tz {
 fn run(cli: Cli, env: Env) -> Result<(), String> {
     let command = match cli.command {
         None => Command::Summary(cli.summary),
-        Some(_) if cli.summary != RangeArgs::default() => {
-            return Err("--since/--until/--source go after the subcommand".into());
+        Some(_) if cli.summary != ReportArgs::default() => {
+            return Err("--since/--until/--source/--json go after the subcommand".into());
         }
         Some(c) => c,
     };
@@ -202,17 +266,20 @@ fn run(cli: Cli, env: Env) -> Result<(), String> {
         style: Style::detect(),
         engine,
     };
+    if let Command::Sources(args) = &command {
+        // Before the ingest, so a newly enabled source is scanned at once.
+        sources::apply(&ctx, args)?;
+    }
+    if !matches!(command, Command::Ingest(_)) {
+        ctx.ingest_first(cli.no_ingest);
+    }
     match command {
         Command::Ingest(args) => ingest::run(&ctx, args),
-        Command::Sources(args) => {
-            sources::apply(&ctx, &args)?;
-            ctx.ingest_first(cli.no_ingest);
-            sources::run(&ctx)
-        }
-        Command::Summary(args) => {
-            ctx.ingest_first(cli.no_ingest);
-            summary::run(&ctx, &args)
-        }
+        Command::Sources(_) => sources::run(&ctx),
+        Command::Summary(args) => summary::run(&ctx, &args),
+        Command::Daily(args) => reports::daily(&ctx, &args),
+        Command::Weekly(args) => reports::weekly(&ctx, &args),
+        Command::Gauge(args) => gauge::run(&ctx, &args),
         Command::Archive { .. } => unreachable!("handled above"),
     }
 }

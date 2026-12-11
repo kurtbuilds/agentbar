@@ -1,0 +1,5 @@
+Day:      2026-11-04 Wed
+Mode:     trailing 7 days (mean of active days)
+Today:    $0.03
+Baseline: $0.01 over 3 day(s): 2026-11-01, 2026-11-02, 2026-11-03
+Fill:     252.7%

@@ -1,124 +1,103 @@
-//! `agentbar summary [--since --until --source]`: tokei-style source → model
-//! table.
+//! `agentbar summary [--since --until --source] [--json]`: tokei-style
+//! source → model table.
 
-use crate::style::{Line, int, table, usd};
-use crate::{Ctx, RangeArgs};
+use crate::style::{AMOUNT_HEADER, Line, amount_cells, table, unpriced_note};
+use crate::{Ctx, ReportArgs};
 use agentbar_core::aggregate::{ModelRow, add_amount};
-use agentbar_core::{Amount, SourceKind};
+use agentbar_core::{Amount, DateRange, SourceKind};
+use serde::Serialize;
 
-pub fn run(ctx: &Ctx, args: &RangeArgs) -> Result<(), String> {
-    let reader = ctx.engine.reader().map_err(|e| e.to_string())?;
-    let rows = reader
-        .by_model(&args.filter(), &ctx.boundary)
+/// The `--json` shape: sources in table order, each with its models.
+#[derive(Debug, Serialize)]
+pub struct SummaryJson {
+    pub range: DateRange,
+    /// `null` = every enabled source.
+    pub source: Option<SourceKind>,
+    pub sources: Vec<SourceJson>,
+    pub total: Amount,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SourceJson {
+    pub source: SourceKind,
+    pub name: String,
+    pub amount: Amount,
+    pub models: Vec<ModelJson>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ModelJson {
+    pub model: String,
+    pub amount: Amount,
+}
+
+pub fn run(ctx: &Ctx, args: &ReportArgs) -> Result<(), String> {
+    let filter = args.range.filter();
+    let rows = ctx
+        .reader()?
+        .by_model(&filter, &ctx.boundary)
         .map_err(|e| e.to_string())?;
-    let names: Vec<(SourceKind, String)> = reader
-        .sources()
-        .map_err(|e| e.to_string())?
-        .into_iter()
-        .map(|s| (s.kind, s.display_name))
-        .collect();
-    let name = |k: SourceKind| {
-        names
-            .iter()
-            .find(|(n, _)| *n == k)
-            .map_or_else(|| k.display_name().to_string(), |(_, d)| d.clone())
-    };
-    crate::emit(&format(ctx, args, &rows, name));
+    let summary = group(ctx, &filter.range, filter.source, &rows)?;
+    if args.json {
+        return ctx.emit_json(&summary);
+    }
+    crate::emit(&format(ctx, args, &summary));
     Ok(())
 }
 
-fn range_label(args: &RangeArgs) -> String {
-    let range = match (args.since, args.until) {
-        (None, None) => "All time".to_string(),
-        (Some(s), None) => format!("Since {s}"),
-        (None, Some(u)) => format!("Until {u}"),
-        (Some(s), Some(u)) => format!("{s} .. {u}"),
-    };
-    match args.source {
-        Some(k) => format!("{range}, {k} only"),
-        None => range,
-    }
-}
-
-/// Cost cell: `-` for no priced events, a `*` when some tokens are unpriced.
-fn cost(a: &Amount) -> String {
-    match (a.unpriced_tokens, a.tokens.total()) {
-        (u, t) if u > 0 && u == t => "unpriced".into(),
-        (u, _) if u > 0 => format!("{}*", usd(a.cost_usd)),
-        _ => usd(a.cost_usd),
-    }
-}
-
-fn cells(label: String, a: &Amount) -> Vec<String> {
-    let t = &a.tokens;
-    vec![
-        label,
-        int(t.input),
-        int(t.output),
-        int(t.reasoning),
-        int(t.cache_read),
-        int(t.cache_write_5m.saturating_add(t.cache_write_1h)),
-        int(t.total()),
-        cost(a),
-    ]
-}
-
-pub fn format(
+/// Group `rows` (already in source order) by source.
+fn group(
     ctx: &Ctx,
-    args: &RangeArgs,
+    range: &DateRange,
+    source: Option<SourceKind>,
     rows: &[ModelRow],
-    name: impl Fn(SourceKind) -> String,
-) -> String {
-    let label = ctx.style.dim(&range_label(args));
-    if rows.is_empty() {
+) -> Result<SummaryJson, String> {
+    let mut out = SummaryJson {
+        range: *range,
+        source,
+        sources: Vec::new(),
+        total: Amount::default(),
+    };
+    for r in rows {
+        if out.sources.last().map(|s| s.source) != Some(r.source) {
+            out.sources.push(SourceJson {
+                source: r.source,
+                name: ctx.source_name(r.source)?,
+                amount: Amount::default(),
+                models: Vec::new(),
+            });
+        }
+        let s = out.sources.last_mut().expect("pushed above");
+        add_amount(&mut s.amount, &r.amount);
+        add_amount(&mut out.total, &r.amount);
+        s.models.push(ModelJson {
+            model: r.model.clone(),
+            amount: r.amount,
+        });
+    }
+    Ok(out)
+}
+
+pub fn format(ctx: &Ctx, args: &ReportArgs, s: &SummaryJson) -> String {
+    let label = ctx.style.dim(&args.range.label());
+    if s.sources.is_empty() {
         return format!("{label}: no usage recorded\n");
     }
     let mut lines = Vec::new();
-    let mut total = Amount::default();
-    let mut i = 0;
-    while i < rows.len() {
-        let source = rows[i].source;
-        let group: Vec<&ModelRow> = rows[i..]
-            .iter()
-            .take_while(|r| r.source == source)
-            .collect();
-        i += group.len();
-        let mut sum = Amount::default();
-        for r in &group {
-            add_amount(&mut sum, &r.amount);
-        }
-        add_amount(&mut total, &sum);
+    for src in &s.sources {
         if !lines.is_empty() {
             lines.push(Line::Rule);
         }
-        lines.push(Line::Group(cells(name(source), &sum)));
-        for r in group {
-            lines.push(Line::Item(cells(r.model.clone(), &r.amount)));
+        lines.push(Line::Group(amount_cells(src.name.clone(), &src.amount)));
+        for m in &src.models {
+            lines.push(Line::Item(amount_cells(m.model.clone(), &m.amount)));
         }
     }
-    lines.push(Line::Total(cells("Total".into(), &total)));
+    lines.push(Line::Total(amount_cells("Total".into(), &s.total)));
+    let mut header = vec!["Source / Model"];
+    header.extend(AMOUNT_HEADER);
     let mut out = format!("{label}\n");
-    out += &table(
-        ctx.style,
-        &[
-            "Source / Model",
-            "Input",
-            "Output",
-            "Reasoning",
-            "Cache Read",
-            "Cache Write",
-            "Total",
-            "Cost",
-        ],
-        1,
-        &lines,
-    );
-    if total.unpriced_tokens > 0 {
-        out += &ctx.style.dim(&format!(
-            "* excludes {} tokens of models with no known price",
-            int(total.unpriced_tokens)
-        ));
-        out.push('\n');
-    }
+    out += &table(ctx.style, &header, 1, &lines);
+    out += &unpriced_note(ctx.style, &s.total);
     out
 }

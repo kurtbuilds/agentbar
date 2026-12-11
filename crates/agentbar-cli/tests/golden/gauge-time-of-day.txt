@@ -1,0 +1,5 @@
+Day:      2026-12-05 Sat
+Mode:     time of day (no usable history)
+Today:    $0.00
+Baseline: none
+Fill:     50.0% (of the day elapsed)
