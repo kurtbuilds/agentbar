@@ -1348,3 +1348,84 @@ fn real_antigravity_summary() {
     println!("models={models:?}");
     crate::sources::util::print_monthly(all.values());
 }
+
+/// The synthetic conversation checked in under `fixtures/antigravity`, used by
+/// the end-to-end ingest test and the CLI golden tests.
+fn synthetic_fixture_path() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/antigravity/antigravity-cli/conversations/synthetic-agy-1.db")
+}
+
+/// One fully specified row: usage fields, a response model and an explicit
+/// `#9.#4` timestamp.
+fn build_dated_row(model: &str, ts_secs: u64, usage: &[(u64, u64)], response_id: &str) -> Vec<u8> {
+    let mut u: Vec<u8> = usage.iter().flat_map(|&(f, v)| enc_varint(f, v)).collect();
+    u.extend(enc_len(11, response_id.as_bytes()));
+    let gen9 = enc_len(4, &[enc_varint(1, ts_secs), enc_varint(2, 0)].concat());
+    let chat_model = [
+        enc_len(4, &u),
+        enc_len(9, &gen9),
+        enc_len(19, model.as_bytes()),
+    ]
+    .concat();
+    enc_len(1, &chat_model)
+}
+
+/// Regenerates the fixture: `cargo test -p agentbar-core -- --ignored
+/// write_synthetic_fixture`.
+#[test]
+#[ignore]
+fn write_synthetic_fixture() {
+    let path = synthetic_fixture_path();
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let _ = std::fs::remove_file(&path);
+    // 2026-11-02T15:00:00Z and 2026-11-04T18:30:00Z.
+    let a = build_dated_row(
+        "gemini-3-flash-a",
+        1_793_631_600,
+        &[(2, 500), (5, 16_000), (9, 40), (10, 300)],
+        "agy-resp-1",
+    );
+    let b = build_dated_row(
+        "model_placeholder_m26",
+        1_793_817_000,
+        &[(2, 1_200), (4, 300), (10, 800)],
+        "agy-resp-2",
+    );
+    // A repeated response id counts once.
+    write_conversation(&path, &[a.clone(), b, a]);
+    let workspace = enc_len(1, b"file:///synthetic/agy-project/");
+    let created = [enc_varint(1, 1_793_631_000), enc_varint(2, 0)].concat();
+    let meta = [enc_len(1, &workspace), enc_len(2, &created)].concat();
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE trajectory_metadata_blob (id text, data blob);")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO trajectory_metadata_blob (id, data) VALUES ('main', ?1)",
+        params![meta],
+    )
+    .unwrap();
+}
+
+#[test]
+fn synthetic_fixture_parses() {
+    let events = parse_file(&synthetic_fixture_path());
+    assert_eq!(
+        models_of(&events),
+        ["gemini-3.5-flash-high", "claude-opus-4-6"]
+    );
+    assert_eq!(events[0].ts_ms, 1_793_631_600_000);
+    assert_eq!(events[1].ts_ms, 1_793_817_000_000);
+    assert_eq!(events[0].cwd.as_deref(), Some("/synthetic/agy-project"));
+    assert_eq!(
+        events[1].tokens,
+        TokenBreakdown {
+            input: 1_200,
+            output: 800,
+            reasoning: 0,
+            cache_read: 0,
+            cache_write_5m: 300,
+            cache_write_1h: 0,
+        }
+    );
+}

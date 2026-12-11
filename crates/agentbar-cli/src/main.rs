@@ -31,12 +31,11 @@ fn default_db(env: &Env) -> PathBuf {
         .join("Library/Application Support/AgentBar/agentbar.sqlite")
 }
 
-/// The writer engine on the CLI's database. Source parsers are registered
-/// by the integration step (I1); archive commands do not need them.
+/// The writer engine on the CLI's database, with every built-in parser.
 fn open_engine(db: Option<PathBuf>, env: &Env) -> Result<Engine, String> {
     let path = db.unwrap_or_else(|| default_db(env));
     let store = Store::open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Engine::new(store, Vec::new(), env.clone()).map_err(|e| e.to_string())
+    Engine::with_builtin_parsers(store, env.clone()).map_err(|e| e.to_string())
 }
 
 fn main() -> ExitCode {

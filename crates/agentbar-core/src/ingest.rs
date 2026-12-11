@@ -401,6 +401,12 @@ impl Engine {
         })
     }
 
+    /// [`Engine::new`] with every built-in parser
+    /// ([`crate::sources::all_parsers`]): the engine the CLI and the app use.
+    pub fn with_builtin_parsers(store: Store, env: Env) -> Result<Engine, StoreError> {
+        Engine::new(store, crate::sources::all_parsers(), env)
+    }
+
     /// A new query handle on this engine's database; see [`Reader`].
     pub fn reader(&self) -> Result<Reader, StoreError> {
         self.store.reader()
