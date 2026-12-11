@@ -15,7 +15,7 @@ enum MainMenu {
         let hideOthers = app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit AgentBar", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: "Quit AgentBar", action: #selector(AppDelegate.quit(_:)), keyEquivalent: "q").target = target
         main.addItem(submenu(app))
 
         let file = NSMenu(title: "File")
