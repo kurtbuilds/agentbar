@@ -120,12 +120,20 @@ impl FolderSink {
             let entry = entry.map_err(|e| io_err(dir, e))?;
             let name = entry.file_name().to_string_lossy().into_owned();
             let path = entry.path();
-            let meta = entry.metadata().map_err(|e| io_err(&path, e))?;
+            if name.starts_with(TMP_PREFIX) {
+                continue;
+            }
+            let meta = match entry.metadata() {
+                Ok(m) => m,
+                // Renamed or removed by a concurrent push since read_dir.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io_err(&path, e)),
+            };
             if meta.is_dir() {
                 self.walk(&path, &format!("{key_prefix}{name}/"), out)?;
                 continue;
             }
-            if !meta.is_file() || name.starts_with(TMP_PREFIX) {
+            if !meta.is_file() {
                 continue;
             }
             let modified_ms = meta
