@@ -681,11 +681,14 @@ actor MockUsageProvider: UsageProvider {
         let now = nowProvider()
         var machines = archives[archiveDestination] ?? []
         let days = records.map(\.day)
-        let me = Self.machine(
-            Self.thisMacID, "MacBook Pro", thisMac: true, lastPush: now, firstDay: days.min(), lastDay: days.max())
         let isFirstPush = !machines.contains { $0.isThisMac }
         machines.removeAll { $0.isThisMac }
-        machines.insert(me, at: 0)
+        // Like the core: a Mac with no history writes nothing and isn't listed.
+        if let first = days.min(), let last = days.max() {
+            machines.insert(
+                Self.machine(Self.thisMacID, "MacBook Pro", thisMac: true, lastPush: now, firstDay: first, lastDay: last),
+                at: 0)
+        }
         archives[archiveDestination] = machines
         lastPush = now
         archiveError = nil

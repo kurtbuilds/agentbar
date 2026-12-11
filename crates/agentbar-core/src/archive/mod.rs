@@ -170,13 +170,17 @@ pub struct MachineManifest {
 pub struct PushReport {
     /// Months whose snapshot was (re)written, oldest first.
     pub months_written: Vec<String>,
+    /// Months whose snapshot was removed because this machine no longer owns
+    /// any of its rows, oldest first.
+    pub months_removed: Vec<String>,
     /// Rows in the written snapshots.
     pub rows_exported: u64,
     pub started_ms: i64,
     pub finished_ms: i64,
 }
 
-/// A machine folder found in the archive.
+/// A machine folder found in the archive that holds history (at least one
+/// snapshot).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchiveMachine {
     pub machine_id: String,
@@ -218,7 +222,7 @@ pub struct ArchiveStatus {
     /// Snapshots the last pulls could not import (`(key, error)`); they are
     /// retried once they change.
     pub import_errors: Vec<(String, String)>,
-    /// Machine folders in the archive, by id.
+    /// Machine folders in the archive with at least one snapshot, by id.
     pub machines: Vec<ArchiveMachine>,
 }
 
@@ -278,23 +282,28 @@ fn scratch_dir() -> Result<tempfile::TempDir> {
         .map_err(|e| io_err(&std::env::temp_dir(), e))
 }
 
-/// Check (or create) `archive.json`.
-fn ensure_archive_json(sink: &dyn ArchiveSink, dir: &Path) -> Result<()> {
+/// Check `archive.json`: refuse a newer format; `false` if it is missing
+/// (written by [`write_archive_json`] before the first file of a push).
+fn check_archive_json(sink: &dyn ArchiveSink, dir: &Path) -> Result<bool> {
     match read_json::<ArchiveManifest>(sink, dir, ARCHIVE_JSON)? {
         Fetched::Found(m) if m.format > ARCHIVE_FORMAT => Err(ArchiveError::FormatTooNew {
             found: m.format,
             supported: ARCHIVE_FORMAT,
         }),
-        Fetched::Found(_) | Fetched::NotLocal => Ok(()),
-        Fetched::Missing => write_json(
-            sink,
-            dir,
-            ARCHIVE_JSON,
-            &ArchiveManifest {
-                format: ARCHIVE_FORMAT,
-            },
-        ),
+        Fetched::Found(_) | Fetched::NotLocal => Ok(true),
+        Fetched::Missing => Ok(false),
     }
+}
+
+fn write_archive_json(sink: &dyn ArchiveSink, dir: &Path) -> Result<()> {
+    write_json(
+        sink,
+        dir,
+        ARCHIVE_JSON,
+        &ArchiveManifest {
+            format: ARCHIVE_FORMAT,
+        },
+    )
 }
 
 impl Engine {
@@ -323,6 +332,13 @@ impl Engine {
     /// Back up this machine's rows (SPEC §4.1 "Push"): rewrite the snapshot of
     /// every dirty month, then `machine.json`. Only rows this machine owns
     /// are exported; rows imported from other machines never are.
+    ///
+    /// The folder holds a snapshot exactly for the months this machine owns
+    /// rows in: a month left without owned rows has its snapshot deleted,
+    /// and a machine with no snapshot at all writes nothing (not even
+    /// `archive.json` or `machine.json`), so a restore-only Mac never shows
+    /// up as a machine in the archive. Only keys in this machine's own
+    /// folder are ever deleted.
     ///
     /// Holds the ingest lock for the whole push (waiting for a running
     /// ingest), so no row can change between a month's export and clearing
@@ -364,26 +380,67 @@ impl Engine {
             return Err(ArchiveError::Unavailable(PathBuf::from(sink.describe())));
         }
         let scratch = scratch_dir()?;
-        ensure_archive_json(sink, scratch.path())?;
+        let mut archive_json = check_archive_json(sink, scratch.path())?;
         let id = store.machine_id().to_string();
+        let manifest_key = machine_json_key(&id);
         let existing: std::collections::HashSet<String> = sink
             .list(&format!("{MACHINES_PREFIX}{id}/"))?
             .into_iter()
             .map(|o| o.key)
             .collect();
+        // The snapshots this machine's folder holds, kept up to date below.
+        let mut snapshots: std::collections::BTreeSet<String> = existing
+            .iter()
+            .filter(|k| parse_snapshot_key(k).is_some_and(|(m, _)| m == id))
+            .cloned()
+            .collect();
         for month in store.dirty_months()? {
             let key = snapshot_key(&id, &month);
             let file = scratch.path().join(format!("events-{month}.sqlite"));
             let rows = store.export_month(&month, &file, started_ms)?;
-            // A month that never had a snapshot and has nothing to back up
-            // (e.g. every row was handed to another machine) needs no file.
-            if rows > 0 || existing.contains(&key) {
+            if rows > 0 {
+                if !archive_json {
+                    write_archive_json(sink, scratch.path())?;
+                    archive_json = true;
+                }
                 sink.put_atomic(&key, &file)?;
+                snapshots.insert(key);
                 report.months_written.push(month.clone());
                 report.rows_exported += rows;
+            } else if snapshots.remove(&key) {
+                // Every row of the month was handed to another machine (or
+                // deleted): its snapshot goes, rather than staying as an
+                // empty file that makes this Mac look like it has history.
+                sink.delete(&key)?;
+                report.months_removed.push(month.clone());
             }
             std::fs::remove_file(&file).map_err(|e| io_err(&file, e))?;
             store.clear_dirty_month(&month)?;
+        }
+        // Snapshots of months this machine no longer owns any row of, left
+        // empty by an earlier version (which rewrote them instead).
+        let owned: std::collections::HashSet<String> = store.owned_months()?.into_iter().collect();
+        let stale: Vec<String> = snapshots
+            .iter()
+            .filter(|k| parse_snapshot_key(k).is_some_and(|(_, m)| !owned.contains(m)))
+            .cloned()
+            .collect();
+        for key in stale {
+            sink.delete(&key)?;
+            snapshots.remove(&key);
+            if let Some((_, month)) = parse_snapshot_key(&key) {
+                report.months_removed.push(month.to_string());
+            }
+        }
+        report.months_removed.sort();
+        // A machine without a single snapshot has no history to show: it
+        // gets no machine.json (and so no folder), and drops the one it had.
+        if snapshots.is_empty() {
+            if existing.contains(&manifest_key) {
+                sink.delete(&manifest_key)?;
+            }
+            report.finished_ms = now_ms();
+            return Ok(report);
         }
         let first_push_ms = match setting_ms(store, keys::FIRST_PUSH_MS)? {
             Some(ms) => ms,
@@ -401,7 +458,10 @@ impl Engine {
             first_push_ms: Some(first_push_ms),
             last_push_ms: Some(started_ms),
         };
-        write_json(sink, scratch.path(), &machine_json_key(&id), &manifest)?;
+        if !archive_json {
+            write_archive_json(sink, scratch.path())?;
+        }
+        write_json(sink, scratch.path(), &manifest_key, &manifest)?;
         report.finished_ms = now_ms();
         Ok(report)
     }
@@ -448,7 +508,9 @@ pub struct ArchiveProbe {
     pub available: bool,
     /// Why the archive could not be listed, if `available` but listing failed.
     pub list_error: Option<String>,
-    /// Machine folders found (this Mac's own folder has `is_self`).
+    /// Machine folders with history (this Mac's own folder has `is_self`).
+    /// Unlike [`ArchiveStatus::machines`], another machine whose snapshots
+    /// are all on this Mac and all empty is left out too.
     pub machines: Vec<ArchiveMachine>,
     /// Rows in the other machines' snapshots that are on this Mac: what a
     /// restore would import (before cross-machine dedupe).
@@ -487,21 +549,34 @@ impl Engine {
         }
         let scratch = scratch_dir()?;
         let tmp = scratch.path().join("probe.sqlite");
+        let mut empty = std::collections::HashSet::new();
         for m in probe.machines.iter().filter(|m| !m.is_self) {
             probe.not_local += m.not_local;
+            let (mut rows, mut counted) = (0, 0);
             for month in &m.months {
                 let key = snapshot_key(&m.machine_id, month);
                 if let Ok(GetOutcome::Downloaded) = sink.get(&key, &tmp) {
-                    probe.events += crate::store::snapshot_rows(&tmp).unwrap_or(0);
+                    if let Ok(n) = crate::store::snapshot_rows(&tmp) {
+                        rows += n;
+                        counted += 1;
+                    }
                     let _ = std::fs::remove_file(&tmp);
                 }
             }
+            // Every snapshot read and all empty (left by an earlier version
+            // after its rows moved to another Mac): no history to offer.
+            if rows == 0 && counted == m.months.len() {
+                empty.insert(m.machine_id.clone());
+            }
+            probe.events += rows;
         }
+        probe.machines.retain(|m| !empty.contains(&m.machine_id));
         Ok(probe)
     }
 }
 
-/// Every machine folder in the archive with its snapshots and manifest.
+/// Every machine folder in the archive that holds at least one snapshot, with
+/// its snapshots and manifest.
 pub fn list_machines(sink: &dyn ArchiveSink, self_id: &str) -> Result<Vec<ArchiveMachine>> {
     let scratch = scratch_dir()?;
     let mut machines: std::collections::BTreeMap<String, ArchiveMachine> = Default::default();
@@ -524,6 +599,10 @@ pub fn list_machines(sink: &dyn ArchiveSink, self_id: &str) -> Result<Vec<Archiv
             }
         }
     }
+    // A folder without a snapshot (only a machine.json, written by earlier
+    // versions on every push) holds no history: it is not a machine to show,
+    // count or restore from.
+    machines.retain(|_, m| !m.months.is_empty());
     for m in machines.values_mut() {
         // An unreadable manifest only loses the display name.
         m.manifest = match read_json(sink, scratch.path(), &machine_json_key(&m.machine_id)) {

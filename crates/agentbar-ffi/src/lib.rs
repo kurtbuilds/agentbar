@@ -132,6 +132,9 @@ impl ArchiveSink for NoSink {
     fn put_atomic(&self, _key: &str, _src: &Path) -> agentbar_core::archive::Result<()> {
         Err(ArchiveError::Unavailable(PathBuf::new()))
     }
+    fn delete(&self, _key: &str) -> agentbar_core::archive::Result<()> {
+        Err(ArchiveError::Unavailable(PathBuf::new()))
+    }
 }
 
 #[derive(uniffi::Object)]

@@ -54,9 +54,16 @@ pub fn run(engine: &Engine, env: &Env, action: Action) -> Result<(), String> {
                 .archive_push(&sink, &info)
                 .map_err(|e| e.to_string())?;
             let elapsed = r.finished_ms - r.started_ms;
+            if !r.months_removed.is_empty() {
+                println!(
+                    "Removed {} month(s) this Mac no longer owns rows in: {}",
+                    r.months_removed.len(),
+                    r.months_removed.join(", ")
+                );
+            }
             if r.months_written.is_empty() {
                 println!(
-                    "Nothing to push; machine.json updated in {} ({elapsed} ms)",
+                    "Nothing to push to {} ({elapsed} ms)",
                     sink.root().display()
                 );
             } else {

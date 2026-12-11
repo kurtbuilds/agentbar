@@ -245,9 +245,28 @@ fn handed_off_rows_leave_the_snapshot() {
     s.upsert_events_from(&[ev("a", NOV, 1), ev("b", NOV, 1)], &foreign(""))
         .unwrap();
     let r = mac.push(&sink).unwrap();
-    assert_eq!(r.months_written, ["2023-11"]);
+    assert!(r.months_written.is_empty());
+    assert_eq!(r.months_removed, ["2023-11"]);
     assert_eq!(r.rows_exported, 0);
-    assert!(snapshot_keys(&sink, &mac).is_empty());
+    let id = mac.id();
+    assert!(!sink.root().join(snapshot_key(&id, "2023-11")).exists());
+    assert!(sink.root().join(snapshot_key(&id, "2023-12")).exists());
+    let st = mac.engine.archive_status(&sink).unwrap();
+    assert_eq!(st.machines[0].months, ["2023-12"]);
+    // The last owned row goes too: the folder is emptied, machine.json
+    // included, and the Mac drops out of the machine list.
+    s.upsert_events_from(&[ev("only-dec", DEC, 1)], &foreign(""))
+        .unwrap();
+    let r = mac.push(&sink).unwrap();
+    assert_eq!(r.months_removed, ["2023-12"]);
+    assert!(!sink.root().join(format!("machines/{id}")).exists());
+    assert!(
+        mac.engine
+            .archive_status(&sink)
+            .unwrap()
+            .machines
+            .is_empty()
+    );
     // A month that never had a snapshot gets no empty file.
     let mac2 = Mac::new();
     mac2.store()
@@ -255,6 +274,113 @@ fn handed_off_rows_leave_the_snapshot() {
         .unwrap();
     mac2.store().upsert_events(&[ev("x", NOV, 1)]).unwrap();
     assert_eq!(mac2.store().dirty_months().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn push_on_an_empty_database_writes_nothing() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    let r = mac.push(&sink).unwrap();
+    assert!(r.months_written.is_empty() && r.months_removed.is_empty());
+    assert!(!sink.root().exists(), "nothing to back up: no files");
+    // The push still counts as a success.
+    assert!(mac.store().setting(keys::LAST_PUSH_MS).unwrap().is_some());
+    assert_eq!(mac.store().setting(keys::FIRST_PUSH_MS).unwrap(), None);
+    // Rows imported from another machine are not this Mac's history either.
+    mac.store()
+        .upsert_events_from(&[ev("theirs", NOV, 1)], &foreign("zzz"))
+        .unwrap();
+    mac.push(&sink).unwrap();
+    assert!(!sink.root().exists());
+}
+
+#[test]
+fn restore_only_mac_does_not_appear_in_the_archive() {
+    let (_d, sink) = folder();
+    let a = Mac::new();
+    a.store()
+        .upsert_events(&[ev("x", NOV, 1), ev("y", DEC, 2)])
+        .unwrap();
+    a.push(&sink).unwrap();
+    // A new Mac restores a's history and pushes, but owns no row.
+    let b = Mac::new();
+    assert_eq!(b.pull(&sink).events_upserted, 2);
+    b.push(&sink).unwrap();
+    assert!(!sink.root().join(format!("machines/{}", b.id())).exists());
+    for mac in [&a, &b] {
+        let st = mac.engine.archive_status(&sink).unwrap();
+        let ids: Vec<_> = st.machines.iter().map(|m| m.machine_id.clone()).collect();
+        assert_eq!(ids, [a.id()]);
+    }
+    // A third Mac is offered one Mac to restore from, with its history.
+    let c = Mac::new();
+    let p = c.engine.archive_probe(&sink).unwrap();
+    assert!(p.has_archive());
+    assert_eq!(p.machines.len(), 1);
+    assert_eq!(p.machines[0].machine_id, a.id());
+    assert!(p.machines[0].manifest.is_some());
+    assert_eq!(p.events, 2);
+    // Once b has a row of its own, it appears with that month.
+    b.store().upsert_events(&[ev("b-own", DEC, 3)]).unwrap();
+    b.push(&sink).unwrap();
+    let st = c.engine.archive_status(&sink).unwrap();
+    assert_eq!(st.machines.len(), 2);
+    let bm = st.machines.iter().find(|m| m.machine_id == b.id()).unwrap();
+    assert_eq!(bm.months, ["2023-12"]);
+    assert!(bm.manifest.is_some());
+    assert_eq!(c.engine.archive_probe(&sink).unwrap().events, 3);
+}
+
+#[test]
+fn legacy_empty_machine_folders_are_ignored_and_cleaned_up() {
+    let (_d, sink) = folder();
+    let a = Mac::new();
+    a.store().upsert_events(&[ev("x", NOV, 1)]).unwrap();
+    a.push(&sink).unwrap();
+    // An earlier version wrote machine.json for a Mac with no history ...
+    let ghost = "00000000-0000-4000-8000-000000000000";
+    let manifest = MachineManifest {
+        format: ARCHIVE_FORMAT,
+        machine_id: ghost.into(),
+        name: "Ghost".into(),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    write_json(&sink, dir.path(), &machine_json_key(ghost), &manifest).unwrap();
+    // ... and rewrote a snapshot empty once its rows moved to another Mac.
+    let b = Mac::new();
+    b.store().upsert_events(&[ev("y", NOV, 1)]).unwrap();
+    b.push(&sink).unwrap();
+    b.store()
+        .upsert_events_from(&[ev("y", NOV, 1)], &foreign(""))
+        .unwrap();
+    b.store().clear_dirty_month("2023-11").unwrap();
+    let empty = dir.path().join("empty.sqlite");
+    b.store().export_month("2023-11", &empty, NOV).unwrap();
+    sink.put_atomic(&snapshot_key(&b.id(), "2023-11"), &empty)
+        .unwrap();
+
+    // Status leaves out the folder without snapshots; the probe also leaves
+    // out the Mac whose only snapshot is empty.
+    let c = Mac::new();
+    let st = c.engine.archive_status(&sink).unwrap();
+    let mut ids: Vec<_> = st.machines.iter().map(|m| m.machine_id.clone()).collect();
+    ids.sort();
+    let mut want = vec![a.id(), b.id()];
+    want.sort();
+    assert_eq!(ids, want);
+    let p = c.engine.archive_probe(&sink).unwrap();
+    let ids: Vec<_> = p.machines.iter().map(|m| m.machine_id.clone()).collect();
+    assert_eq!(ids, [a.id()]);
+    assert_eq!(p.events, 1);
+    // b's next push removes its stale empty snapshot and machine.json.
+    let r = b.push(&sink).unwrap();
+    assert_eq!(r.months_removed, ["2023-11"]);
+    assert!(!sink.root().join(format!("machines/{}", b.id())).exists());
+    let st = c.engine.archive_status(&sink).unwrap();
+    assert_eq!(st.machines.len(), 1);
+    // Nobody deletes another machine's folder.
+    assert!(sink.root().join(machine_json_key(ghost)).exists());
 }
 
 #[test]
@@ -333,6 +459,9 @@ impl ArchiveSink for FailingSink {
             });
         }
         self.0.put_atomic(key, src)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.0.delete(key)
     }
 }
 
