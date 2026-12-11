@@ -417,7 +417,7 @@ impl Engine {
     }
 
     /// Reload the active price table if another process replaced it.
-    fn sync_pricing(&self) -> Result<Arc<Pricing>, StoreError> {
+    pub(crate) fn sync_pricing(&self) -> Result<Arc<Pricing>, StoreError> {
         let meta = self.store.active_price_version()?;
         let mut active = self.active();
         if meta.is_some() && meta != active.loaded_meta {
@@ -812,4 +812,4 @@ impl FileCtx<'_> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

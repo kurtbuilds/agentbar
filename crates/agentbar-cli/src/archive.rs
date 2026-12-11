@@ -1,4 +1,4 @@
-//! `agentbar archive status|push` (SPEC §8, §4.1).
+//! `agentbar archive status|push|pull` (SPEC §8, §4.1).
 
 use agentbar_core::archive::{ArchiveMachine, icloud_destination, keys};
 use agentbar_core::{ArchiveStatus, Engine, Env, FolderSink, MachineInfo};
@@ -12,6 +12,8 @@ pub enum Action {
     Status(Dest),
     /// Back up this Mac's history now
     Push(Dest),
+    /// Import other Macs' history (also restores into an empty database)
+    Pull(Dest),
 }
 
 #[derive(Debug, Args)]
@@ -65,6 +67,30 @@ pub fn run(engine: &Engine, env: &Env, action: Action) -> Result<(), String> {
                     sink.root().display(),
                     r.months_written.join(", ")
                 );
+            }
+            Ok(())
+        }
+        Action::Pull(dest) => {
+            let sink = destination(engine, env, dest)?;
+            let r = engine.archive_pull(&sink).map_err(|e| e.to_string())?;
+            println!(
+                "Imported {} of {} snapshot(s) from {} ({} unchanged), {} event(s) added or \
+                 updated in {} ms",
+                r.files_imported,
+                r.files_seen,
+                sink.root().display(),
+                r.files_unchanged,
+                r.events_upserted,
+                r.finished_ms - r.started_ms
+            );
+            if r.rows_skipped > 0 {
+                println!("Skipped {} row(s) this version cannot read", r.rows_skipped);
+            }
+            for key in &r.not_local {
+                println!("Not downloaded yet (retried next pull): {key}");
+            }
+            for e in &r.errors {
+                println!("Could not import {}: {}", e.key, e.message);
             }
             Ok(())
         }
@@ -125,6 +151,10 @@ pub fn format_status(s: &ArchiveStatus) -> String {
         row("List error:", e.clone());
     }
     row("Not pushed:", months(&s.dirty_months));
+    row("Local events:", s.local_events.to_string());
+    for (key, error) in &s.import_errors {
+        row("Bad snapshot:", format!("{key}: {error}"));
+    }
     out.push_str(&format!("Machines ({}):\n", s.machines.len()));
     for m in &s.machines {
         out.push_str(&machine_line(m));

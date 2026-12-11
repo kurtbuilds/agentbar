@@ -21,7 +21,7 @@ pub mod time;
 
 pub use archive::{
     ArchiveError, ArchiveSink, ArchiveStatus, FolderSink, GetOutcome, MachineInfo, ObjectMeta,
-    PushReport,
+    PullIssue, PullReport, PushReport,
 };
 pub use ingest::{
     DetectedSource, Engine, IngestError, IngestIssue, IngestIssueKind, IngestReport,
