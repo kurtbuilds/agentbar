@@ -166,31 +166,83 @@ fn discovers_only_db_files() {
     assert_eq!(files, [dir.path().join("a.db")]);
 }
 
-#[test]
-fn reading_creates_and_modifies_nothing() {
-    let dir = tempfile::tempdir().unwrap();
-    // A WAL-mode database, as Antigravity writes it, closed cleanly.
-    let path = dir.path().join("wal mode #1.db");
+/// Names, sizes and mtimes of everything in `dir`.
+fn listing(dir: &Path) -> Vec<(std::ffi::OsString, u64, std::time::SystemTime)> {
+    let mut v: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| {
+            let m = e.as_ref().unwrap().metadata().unwrap();
+            (e.unwrap().file_name(), m.len(), m.modified().unwrap())
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// A WAL-mode database, as Antigravity writes it, closed cleanly (so no
+/// `-wal` or `-shm` is left behind).
+fn clean_wal_mode_conversation(path: &Path) {
     {
-        let conn = Connection::open(&path).unwrap();
+        let conn = Connection::open(path).unwrap();
         conn.pragma_update(None, "journal_mode", "wal").unwrap();
     }
-    write_conversation(&path, &[build_gen_metadata()]);
-    let listing = || {
-        let mut v: Vec<_> = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| {
-                let e = e.unwrap();
-                (e.file_name(), e.metadata().unwrap().modified().unwrap())
-            })
-            .collect();
-        v.sort();
-        v
-    };
-    let before = listing();
+    write_conversation(path, &[build_gen_metadata()]);
+}
+
+#[test]
+fn reading_creates_and_modifies_nothing() {
+    // No WAL at all.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wal mode #1.db");
+    clean_wal_mode_conversation(&path);
+    let before = listing(dir.path());
     assert_eq!(before.len(), 1, "no -wal/-shm left behind by the writer");
     assert_eq!(parse_file(&path).len(), 1);
-    assert_eq!(listing(), before);
+    assert_eq!(listing(dir.path()), before);
+
+    // An empty WAL and no -shm (a cleanly checkpointed, still-open db).
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty-wal.db");
+    clean_wal_mode_conversation(&path);
+    std::fs::write(sibling(&path, "-wal"), b"").unwrap();
+    let before = listing(dir.path());
+    assert_eq!(before.len(), 2);
+    assert_eq!(parse_file(&path).len(), 1);
+    assert_eq!(listing(dir.path()), before);
+}
+
+#[test]
+fn a_live_wal_without_shm_is_read_from_a_private_copy() {
+    // A writer with uncheckpointed rows; its db and WAL are copied without
+    // the -shm, as after a crash.
+    let src = tempfile::tempdir().unwrap();
+    let live = src.path().join("live.db");
+    let writer = Connection::open(&live).unwrap();
+    writer.pragma_update(None, "journal_mode", "wal").unwrap();
+    writer.pragma_update(None, "wal_autocheckpoint", 0).unwrap();
+    writer
+        .execute_batch("CREATE TABLE gen_metadata (idx integer, data blob, size integer);")
+        .unwrap();
+    for (i, id) in ["resp-1", "resp-2"].iter().enumerate() {
+        writer
+            .execute(
+                "INSERT INTO gen_metadata VALUES (?1, ?2, 0)",
+                params![i as i64, build_row(Some("gemini-3-flash-a"), None, id)],
+            )
+            .unwrap();
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("crashed.db");
+    std::fs::copy(&live, &path).unwrap();
+    std::fs::copy(sibling(&live, "-wal"), sibling(&path, "-wal")).unwrap();
+    assert!(std::fs::metadata(sibling(&path, "-wal")).unwrap().len() > 0);
+
+    let before = listing(dir.path());
+    assert_eq!(before.len(), 2, "db and -wal, no -shm");
+    let events = parse_file(&path);
+    assert_eq!(listing(dir.path()), before, "no -shm created");
+    let keys: Vec<_> = events.iter().map(|e| e.dedup_key.as_str()).collect();
+    assert_eq!(keys, ["resp-1", "resp-2"], "WAL rows are read");
 }
 
 #[test]
@@ -302,22 +354,37 @@ fn parses_tokens_model_and_workspace_from_db() {
 }
 
 #[test]
-fn overlarge_varint_token_counts_saturate() {
-    let usage = [
-        enc_varint(1, 1132),
-        enc_varint(2, u64::MAX),
-        enc_varint(3, u64::MAX),
-        enc_varint(4, u64::MAX),
-        enc_varint(9, u64::MAX),
-        enc_len(11, b"resp-overflow"),
-    ]
-    .concat();
-    let chat_model = [enc_len(4, &usage), enc_len(19, b"gemini-3-flash-a")].concat();
-    let e = parse_isolated_row(&enc_len(1, &chat_model), 1_000).expect("parses");
-    assert_eq!(e.tokens.input, u64::MAX);
-    assert_eq!(e.tokens.cache_write_5m, u64::MAX);
-    assert_eq!(e.tokens.reasoning, u64::MAX);
-    assert_eq!(e.tokens.output, 0); // #3 - #9 saturates instead of wrapping
+fn overlarge_varint_token_counts_are_skipped() {
+    // tokscale saturates these; we reject the row and count it as skipped,
+    // since a `u64::MAX` count would poison every sum (and can't be bound to
+    // a SQLite INTEGER).
+    let row = |counts: &[(u64, u64)], id: &str| {
+        let mut usage = enc_varint(1, 1132);
+        for &(f, v) in counts {
+            usage.extend(enc_varint(f, v));
+        }
+        usage.extend(enc_len(11, id.as_bytes()));
+        let chat_model = [enc_len(4, &usage), enc_len(19, b"gemini-3-flash-a")].concat();
+        enc_len(1, &chat_model)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overflow.db");
+    write_conversation(
+        &path,
+        &[
+            row(
+                &[(2, u64::MAX), (3, u64::MAX), (4, u64::MAX), (9, u64::MAX)],
+                "resp-overflow",
+            ),
+            row(&[(5, 1_000_000_000_001)], "resp-just-over"),
+            row(&[(2, 1_000_000_000_000), (10, 7)], "resp-at-bound"),
+        ],
+    );
+    let out = AntigravityParser.parse(&path, None).unwrap();
+    assert_eq!(out.skipped, 2);
+    assert_eq!(out.events.len(), 1);
+    assert_eq!(out.events[0].dedup_key, "resp-at-bound");
+    assert_eq!(out.events[0].tokens.input, 1_000_000_000_000);
 }
 
 #[test]
@@ -376,8 +443,31 @@ fn dedupes_repeated_response_ids_and_skips_zero_usage() {
     let events = parse_file(&path);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].dedup_key, "resp-1");
-    // No trajectory blob: the row falls back to the file mtime.
+    // No trajectory blob: the row falls back to the file's birth time.
     assert!(events[0].ts_ms > 0);
+}
+
+#[test]
+fn undated_rows_fall_back_to_birth_time_not_mtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("undated.db");
+    write_conversation(&path, &[build_gen_metadata()]);
+    let Ok(born) = std::fs::metadata(&path).and_then(|m| m.created()) else {
+        return; // No birth time on this filesystem: mtime is all there is.
+    };
+    let born = chrono::DateTime::<chrono::Utc>::from(born).timestamp_millis();
+    for days in [1, 30] {
+        // The agent rewriting the file moves its mtime forward, not the
+        // row's time.
+        let later = std::time::SystemTime::now() + std::time::Duration::from_secs(days * 86_400);
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(later)
+            .unwrap();
+        assert_eq!(parse_file(&path)[0].ts_ms, born);
+    }
 }
 
 #[test]
@@ -1143,6 +1233,44 @@ fn steps_table_dates_modern_agy_turns_by_gen_idx_with_gaps() {
     assert_eq!(ts, [t1 * 1_000, t2 * 1_000]);
 }
 
+#[test]
+fn rows_without_a_step_are_dated_from_neighbouring_steps() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps-interpolated.db");
+    let (t1, t2) = (1_789_200_000_i64, 1_789_200_400_i64);
+    let cache_metadata = enc_len(10, b"cache metadata payload that is not a timestamp");
+    let step = |s: i64, idx: u64| {
+        [
+            enc_len(1, &[enc_varint(1, s as u64), enc_varint(2, 0)].concat()),
+            enc_len(20, &enc_varint(3, idx)),
+        ]
+        .concat()
+    };
+    let rows: Vec<_> = (0..6)
+        .map(|i| (i, build_row_with_gen9(&cache_metadata, &format!("r{i}"))))
+        .collect();
+    // Steps for rows 1 and 5 only.
+    steps_db(&path, &rows, &[step(t1, 1), step(t2, 5)]);
+    let ts: Vec<_> = parse_file(&path).iter().map(|e| e.ts_ms).collect();
+    let (m1, m2) = (t1 * 1_000, t2 * 1_000);
+    let q = (m2 - m1) / 4;
+    assert_eq!(ts, [m1, m1, m1 + q, m1 + 2 * q, m1 + 3 * q, m2]);
+}
+
+#[test]
+fn rows_with_no_dated_neighbour_keep_the_session_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("steps-none.db");
+    let cache_metadata = enc_len(10, b"cache metadata payload that is not a timestamp");
+    steps_db(
+        &path,
+        &[(0, build_row_with_gen9(&cache_metadata, "a"))],
+        &[],
+    );
+    // `build_trajectory_meta`'s created-at.
+    assert_eq!(parse_file(&path)[0].ts_ms, 1_781_502_653_000);
+}
+
 // --- workspace URIs ------------------------------------------------------------
 
 #[test]
@@ -1194,24 +1322,29 @@ fn uri_escape_keeps_paths_with_special_characters_openable() {
 fn real_antigravity_summary() {
     let parser = AntigravityParser;
     let env = Env::from_process();
-    let mut all: HashMap<String, UsageEvent> = HashMap::new();
-    let (mut files, mut errors) = (0, 0);
+    let mut events = Vec::new();
+    let (mut files, mut errors, mut skipped) = (0, 0, 0);
     let mut models: HashMap<String, u64> = HashMap::new();
     for root in parser.roots(&env) {
         for f in parser.discover_files(&root) {
             files += 1;
             match parser.parse(&f, None) {
                 Ok(out) => {
-                    for e in out.events {
+                    skipped += out.skipped;
+                    for e in &out.events {
                         *models.entry(e.model.clone()).or_default() += 1;
-                        all.entry(e.dedup_key.clone()).or_insert(e);
                     }
+                    events.extend(out.events);
                 }
                 Err(_) => errors += 1,
             }
         }
     }
-    println!("files={files} errors={errors} events={}", all.len());
+    let all = crate::sources::util::store_merge(&events);
+    println!(
+        "files={files} errors={errors} skipped={skipped} events={}",
+        all.len()
+    );
     println!("models={models:?}");
     crate::sources::util::print_monthly(all.values());
 }

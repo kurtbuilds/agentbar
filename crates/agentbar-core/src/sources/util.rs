@@ -88,8 +88,39 @@ pub(crate) fn mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+/// File birth (creation) time as unix ms, falling back to the mtime where
+/// the platform or filesystem doesn't record it. Unlike the mtime, it does
+/// not move when a file is rewritten in place. Only a last-resort timestamp.
+pub(crate) fn birth_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.created())
+        .ok()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp_millis())
+        .unwrap_or_else(|| mtime_ms(path))
+}
+
+/// Largest token count accepted for a single counter of a single record.
+///
+/// 10^12 tokens is far beyond any real call or session (the largest context
+/// windows are ~10^6), yet small enough that sums over millions of events stay
+/// far below both `u64::MAX` and SQLite's signed 64-bit INTEGER. A record with
+/// any counter above it is corrupt (or a saturated float, or a `-1` varint)
+/// and is counted in [`crate::ParseOutput::skipped`] instead of being emitted.
+pub(crate) const MAX_TOKEN_COUNT: u64 = 1_000_000_000_000;
+
+/// True if every count is at most [`MAX_TOKEN_COUNT`].
+pub(crate) fn counts_plausible(counts: &[u64]) -> bool {
+    counts.iter().all(|&c| c <= MAX_TOKEN_COUNT)
+}
+
+/// Byte-substring search, used as a cheap pre-filter before JSON decoding.
+pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// A JSON number as a non-negative count; strings, negatives and other types
-/// count as absent. Floats are truncated.
+/// count as absent. Floats are truncated, and huge ones saturate to
+/// `u64::MAX`, so callers must check [`counts_plausible`].
 pub(crate) fn json_count(v: Option<&Value>) -> Option<u64> {
     let v = v?;
     v.as_u64()
@@ -101,6 +132,44 @@ pub(crate) fn json_count(v: Option<&Value>) -> Option<u64> {
         })
 }
 
+/// A directory named by an environment variable, with a leading `~`
+/// expanded against `home` (shells expand it, config files and launchd
+/// plists don't).
+pub(crate) fn env_dir(home: &Path, value: &str) -> PathBuf {
+    match value.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(value),
+    }
+}
+
+/// Canonical form of a root that may not exist yet: the longest existing
+/// ancestor is resolved (symlinks, `.`, `..`), the rest is appended as is.
+/// Redundant separators and trailing slashes disappear either way.
+pub(crate) fn canonical_root(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            return rest.iter().rev().fold(c, |acc, name| acc.join(name));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return path.components().collect(),
+        }
+    }
+}
+
+/// [`canonical_root`] every root and drop duplicates, so that e.g.
+/// `CLAUDE_CONFIG_DIR=~/.claude/` or a symlinked home doesn't make a parser
+/// walk (and emit) the same files twice under two spellings.
+pub(crate) fn canonical_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    dedup_paths(roots.iter().map(|r| canonical_root(r)).collect())
+}
+
 /// Remove duplicate paths while keeping the first occurrence's order.
 pub(crate) fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
@@ -108,6 +177,38 @@ pub(crate) fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .into_iter()
         .filter(|p| seen.insert(p.clone()))
         .collect()
+}
+
+/// Test-only reimplementation of the store's merge of duplicate rows
+/// (`(source, dedup_key)` collisions across parses): per-field max, earliest
+/// timestamp, and split-aware cache writes (`total = max(totals)`,
+/// `1h = max(1h)`, `5m = total - 1h`). Kept independent of the parsers' own
+/// merge code so tests can check that the two agree.
+#[cfg(test)]
+pub(crate) fn store_merge<'a>(
+    events: impl IntoIterator<Item = &'a crate::UsageEvent>,
+) -> std::collections::BTreeMap<String, crate::UsageEvent> {
+    let mut rows = std::collections::BTreeMap::new();
+    for e in events {
+        rows.entry(e.dedup_key.clone())
+            .and_modify(|row: &mut crate::UsageEvent| {
+                let (a, b) = (row.tokens, e.tokens);
+                let total_w =
+                    (a.cache_write_5m + a.cache_write_1h).max(b.cache_write_5m + b.cache_write_1h);
+                let w1h = a.cache_write_1h.max(b.cache_write_1h);
+                row.tokens = crate::TokenBreakdown {
+                    input: a.input.max(b.input),
+                    output: a.output.max(b.output),
+                    reasoning: a.reasoning.max(b.reasoning),
+                    cache_read: a.cache_read.max(b.cache_read),
+                    cache_write_5m: total_w - w1h,
+                    cache_write_1h: w1h,
+                };
+                row.ts_ms = row.ts_ms.min(e.ts_ms);
+            })
+            .or_insert_with(|| e.clone());
+    }
+    rows
 }
 
 /// Test helper for the `#[ignore]`d real-data checks: per-month event counts
@@ -183,5 +284,58 @@ mod tests {
         assert_eq!(json_count(Some(&json!(2.9))), Some(2));
         assert_eq!(json_count(Some(&json!("5"))), None);
         assert_eq!(json_count(None), None);
+        assert_eq!(json_count(Some(&json!(1e300))), Some(u64::MAX));
+    }
+
+    #[test]
+    fn plausibility_bound() {
+        assert!(counts_plausible(&[]));
+        assert!(counts_plausible(&[0, MAX_TOKEN_COUNT]));
+        assert!(!counts_plausible(&[1, MAX_TOKEN_COUNT + 1]));
+        assert!(!counts_plausible(&[u64::MAX]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn roots_are_canonicalized_and_deduped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(tmp.path()).unwrap().join("real");
+        std::fs::create_dir_all(real.join(".claude/projects")).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
+        let roots = canonical_roots(vec![
+            tmp.path().join("link/.claude/projects"),
+            PathBuf::from(format!("{}/.claude//projects/", real.display())),
+            real.join(".claude/./projects"),
+            // Missing leaf under a symlinked, existing parent.
+            tmp.path().join("link/.config/claude/projects"),
+            real.join(".config/claude/projects"),
+        ]);
+        assert_eq!(
+            roots,
+            [
+                real.join(".claude/projects"),
+                real.join(".config/claude/projects")
+            ]
+        );
+        assert_eq!(
+            canonical_root(Path::new("/nonexistent-root/a//b/")),
+            PathBuf::from("/nonexistent-root/a/b")
+        );
+    }
+
+    #[test]
+    fn env_dirs_expand_the_home_tilde() {
+        let home = Path::new("/h");
+        assert_eq!(env_dir(home, "~"), PathBuf::from("/h"));
+        assert_eq!(env_dir(home, "~/.claude/"), PathBuf::from("/h/.claude/"));
+        assert_eq!(env_dir(home, "~other/x"), PathBuf::from("~other/x"));
+        assert_eq!(env_dir(home, "/abs"), PathBuf::from("/abs"));
+    }
+
+    #[test]
+    fn contains_finds_substrings() {
+        assert!(contains(b"abc", b"bc"));
+        assert!(!contains(b"abc", b"cd"));
+        assert!(!contains(b"", b"a"));
     }
 }

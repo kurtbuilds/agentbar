@@ -15,8 +15,8 @@
 //! derived from the thread id and cumulative totals, never from the path.
 
 use super::util::{
-    dedup_paths, file_name_ends_with, for_each_line, io_err, json_count, mtime_ms, open_at,
-    parse_rfc3339_ms, walk_files,
+    canonical_roots, contains, counts_plausible, env_dir, file_name_ends_with, for_each_line,
+    io_err, json_count, mtime_ms, open_at, parse_rfc3339_ms, walk_files,
 };
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
@@ -33,16 +33,18 @@ impl SourceParser for CodexParser {
         SourceKind::Codex
     }
 
+    /// 2: archives count records pending at EOF, record keys for confirmed
+    /// records, fork-child scope, absurd counts skipped, versioned state.
     fn parser_version(&self) -> u32 {
-        1
+        2
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
         let home = env
             .var("CODEX_HOME")
-            .map(PathBuf::from)
+            .map(|d| env_dir(&env.home, d))
             .unwrap_or_else(|| env.home.join(".codex"));
-        dedup_paths(vec![home.join("sessions"), home.join("archived_sessions")])
+        canonical_roots(vec![home.join("sessions"), home.join("archived_sessions")])
     }
 
     fn discover_files(&self, root: &Path) -> Vec<PathBuf> {
@@ -68,18 +70,27 @@ impl SourceParser for CodexParser {
             // A truncated or corrupt frame surfaces while reading.
             for_each_line(BufReader::new(decoder), 0, true, |l| p.line(l))
                 .map_err(|e| format_err(path, e))?;
+            // An archive never grows: a record still waiting for its
+            // token_count at EOF will never get one, so count it now (it is
+            // parsed exactly once, so this is its only chance).
+            p.emit_pending_record();
             return Ok(p.finish(0));
         }
-        let start = match resume {
-            Some(r) => {
-                if !r.state.is_empty() {
-                    // Unreadable carry state (e.g. from an older build): the
-                    // engine re-parses fully when parser_version changes, so
-                    // a fresh state here only loses the session context.
-                    p.state = serde_json::from_slice(&r.state).unwrap_or_default();
+        // A live file may still grow, so (like tokscale) a record pending at
+        // EOF stays pending; it travels in `Resume.state` and is settled by
+        // whatever the resumed parse reads next.
+        let start = match resume.filter(|r| r.byte_offset > 0) {
+            Some(r) => match decode_state(&r.state) {
+                Some(state) => {
+                    p.state = state;
+                    r.byte_offset
                 }
-                r.byte_offset
-            }
+                // Unreadable or foreign carry state: resuming without it
+                // would misattribute the rest of the file, so re-read it
+                // from the start. Re-emitted events are duplicates, which
+                // the store merges.
+                None => 0,
+            },
             None => 0,
         };
         let reader = open_at(path, start)?;
@@ -87,6 +98,38 @@ impl SourceParser for CodexParser {
             for_each_line(reader, start, false, |l| p.line(l)).map_err(|e| io_err(path, e))?;
         Ok(p.finish(end))
     }
+}
+
+/// Version of the [`State`] JSON in `Resume.state`. Bump on any change to
+/// `State` or `PendingRecord` that an older encoding can't be read as.
+const STATE_VERSION: u32 = 2;
+
+#[derive(Serialize)]
+struct StateOut<'a> {
+    v: u32,
+    state: &'a State,
+}
+
+#[derive(Deserialize)]
+struct StateIn {
+    v: u32,
+    state: State,
+}
+
+fn encode_state(state: &State) -> Vec<u8> {
+    serde_json::to_vec(&StateOut {
+        v: STATE_VERSION,
+        state,
+    })
+    .unwrap_or_default()
+}
+
+/// `None` for an empty, undecodable or other-version state.
+fn decode_state(raw: &[u8]) -> Option<State> {
+    serde_json::from_slice::<StateIn>(raw)
+        .ok()
+        .filter(|s| s.v == STATE_VERSION)
+        .map(|s| s.state)
 }
 
 fn is_zst(path: &Path) -> bool {
@@ -234,6 +277,17 @@ impl Totals {
         }
     }
 
+    /// No counter is beyond [`super::util::MAX_TOKEN_COUNT`].
+    fn plausible(self) -> bool {
+        counts_plausible(&[
+            self.input,
+            self.output,
+            self.cached,
+            self.reasoning,
+            self.cache_write,
+        ])
+    }
+
     fn same_counts(self, o: Totals) -> bool {
         self.input == o.input
             && self.output == o.output
@@ -293,12 +347,19 @@ impl Totals {
 
     /// SPEC §3.2: `input` excludes cached input; reasoning is a subset of
     /// output and is split out of it.
+    ///
+    /// `cache_write_input_tokens` maps to `cache_write_5m` and is *not*
+    /// subtracted from `input`. Whether Codex counts cache writes inside
+    /// `input_tokens` (as it does cached reads) is unknown: every real log
+    /// seen so far reports 0. If it does, `input` over-counts by the write.
+    /// Every subtraction saturates, so no combination of counters (e.g. a
+    /// cache write larger than `input - cached`) can underflow.
     fn tokens(self) -> TokenBreakdown {
         let cached = self.cached.min(self.input);
         let reasoning = self.reasoning.min(self.output);
         TokenBreakdown {
-            input: self.input - cached,
-            output: self.output - reasoning,
+            input: self.input.saturating_sub(cached),
+            output: self.output.saturating_sub(reasoning),
             reasoning,
             cache_read: cached,
             cache_write_5m: self.cache_write,
@@ -337,6 +398,9 @@ struct State {
     fork_is_user_fork: bool,
     fork_inherited_baseline: Option<Totals>,
     fork_inherited_reported_total: Option<u64>,
+    /// A forked child's totals have moved past the inherited baseline: what
+    /// follows is the child's own activity, keyed under the child's id.
+    fork_past_baseline: bool,
 
     // `token_usage_record` settlement.
     pending_record: Option<PendingRecord>,
@@ -356,13 +420,26 @@ struct PendingRecord {
 const SETTLED_RECORD_LIMIT: usize = 16;
 
 impl State {
-    /// Identity shared by sibling fork replays: the fork parent, else the
-    /// thread itself.
-    fn dedup_scope<'a>(&'a self, fallback: &'a str) -> &'a str {
-        self.forked_from_id
-            .as_deref()
-            .or(self.session_id.as_deref())
-            .unwrap_or(fallback)
+    /// Key prefix for this thread's events.
+    ///
+    /// A forked child copies its parent's history, so until the child's
+    /// totals move past the inherited baseline its keys use the parent's id
+    /// (copied history dedupes against the parent and sibling forks). After
+    /// that the child's own calls are scoped `{parent}:fork:{child}`, so a
+    /// parent call and a child call with identical totals can't collapse.
+    /// Without a known baseline the boundary is unknowable and the parent
+    /// scope is kept (tokscale's behavior).
+    fn dedup_scope(&self, fallback: &str) -> String {
+        match (&self.forked_from_id, &self.fork_child_id) {
+            (Some(parent), Some(child)) if self.fork_past_baseline => {
+                format!("{parent}:fork:{child}")
+            }
+            (Some(parent), _) => parent.clone(),
+            _ => self
+                .session_id
+                .clone()
+                .unwrap_or_else(|| fallback.to_string()),
+        }
     }
 
     fn take_settled(&mut self, emitted: Totals) -> bool {
@@ -461,21 +538,26 @@ impl FileParser {
             if !self.state.fork_waiting && !from_other_thread {
                 // A record still pending never got its token_count.
                 self.emit_pending_record();
-                self.state.pending_record = payload
+                let usage = payload
                     .usage
                     .as_ref()
                     .filter(|u| u.has_counters())
-                    .map(|u| PendingRecord {
-                        usage: Totals::from_raw(u),
-                        ts_ms: ts,
-                        turn_id: payload
-                            .turn_id
-                            .clone()
-                            .or_else(|| self.state.current_turn_id.clone()),
-                        response_id: payload.response_id.clone(),
-                        model: extract_model(&payload),
-                        after_compacted: false,
-                    });
+                    .map(Totals::from_raw);
+                if usage.is_some_and(|u| !u.plausible()) {
+                    self.skipped += 1;
+                    return;
+                }
+                self.state.pending_record = usage.map(|usage| PendingRecord {
+                    usage,
+                    ts_ms: ts,
+                    turn_id: payload
+                        .turn_id
+                        .clone()
+                        .or_else(|| self.state.current_turn_id.clone()),
+                    response_id: payload.response_id.clone(),
+                    model: extract_model(&payload),
+                    after_compacted: false,
+                });
             }
             return;
         }
@@ -631,6 +713,7 @@ impl FileParser {
                 st.fork_replay_session_id = None;
                 st.fork_inherited_baseline = None;
                 st.fork_inherited_reported_total = None;
+                st.fork_past_baseline = false;
                 st.fork_task_started_turn_ids.clear();
                 st.fork_is_user_fork = p.thread_source.as_deref() == Some("user");
             }
@@ -658,6 +741,16 @@ impl FileParser {
 
         let total = info.total_token_usage.as_ref().map(Totals::from_raw);
         let last = info.last_token_usage.as_ref().map(Totals::from_raw);
+        let reported = info
+            .total_token_usage
+            .as_ref()
+            .and_then(RawUsage::reported_total);
+        if total.into_iter().chain(last).any(|t| !t.plausible())
+            || reported.is_some_and(|r| !counts_plausible(&[r]))
+        {
+            self.skipped += 1;
+            return;
+        }
 
         // Forked children can replay several parent snapshots after their
         // own first turn_context; skip until totals move past the baseline.
@@ -675,8 +768,11 @@ impl FileParser {
             st.pending_record = None;
             return;
         }
-        st.fork_inherited_baseline = None;
-        st.fork_inherited_reported_total = None;
+        let had_baseline = st.fork_inherited_baseline.take().is_some();
+        let had_reported_baseline = st.fork_inherited_reported_total.take().is_some();
+        if had_baseline || had_reported_baseline {
+            st.fork_past_baseline = true;
+        }
 
         // tokscale's (total, last, previous) table. `last_token_usage` is the
         // increment; totals only gate duplicates and regressions.
@@ -722,12 +818,13 @@ impl FileParser {
         };
         st.previous_totals = next_totals;
 
-        if st
+        // The pending record this token_count reports, if any.
+        let confirmed_response_id = if st
             .pending_record
             .as_ref()
             .is_some_and(|r| r.usage.reports_same_response(usage))
         {
-            st.pending_record = None;
+            st.pending_record.take().and_then(|r| r.response_id)
         } else if st.take_settled(usage) {
             // Late report of a record already counted on its own.
             return;
@@ -737,17 +834,22 @@ impl FileParser {
             .is_some_and(|r| r.after_compacted)
         {
             self.emit_pending_record();
+            None
         } else {
             // Outside compaction the next report confirms the record by order.
-            self.state.pending_record = None;
-        }
+            self.state.pending_record.take().and_then(|r| r.response_id)
+        };
         self.state.turn_id_announced_by_task_started = false;
 
-        let scope = self.state.dedup_scope(&self.path_session).to_string();
-        let key = match (total, ts) {
-            (Some(t), _) => format!("{scope}:{}", t.fingerprint()),
-            (None, Some(ts)) => format!("{scope}:ts{ts}:{}", usage.fingerprint()),
-            (None, None) => format!("{scope}:n{ordinal}:{}", usage.fingerprint()),
+        let scope = self.state.dedup_scope(&self.path_session);
+        let key = match (confirmed_response_id, total, ts) {
+            // The token_count of a record keeps the record's key, so an
+            // archive that counted the record alone at EOF and a live copy
+            // that later saw its token_count yield one row, not two.
+            (Some(id), _, _) => format!("{scope}:rec:{id}"),
+            (None, Some(t), _) => format!("{scope}:{}", t.fingerprint()),
+            (None, None, Some(ts)) => format!("{scope}:ts{ts}:{}", usage.fingerprint()),
+            (None, None, None) => format!("{scope}:n{ordinal}:{}", usage.fingerprint()),
         };
         let ts_ms = match ts {
             Some(ts) => ts,
@@ -770,7 +872,7 @@ impl FileParser {
         if tokens.is_zero() {
             return;
         }
-        let scope = self.state.dedup_scope(&self.path_session).to_string();
+        let scope = self.state.dedup_scope(&self.path_session);
         let key = match &r.response_id {
             Some(id) => format!("{scope}:rec:{id}"),
             None => format!(
@@ -863,7 +965,7 @@ impl FileParser {
             events,
             resume: Resume {
                 byte_offset: end,
-                state: serde_json::to_vec(&self.state).unwrap_or_default(),
+                state: encode_state(&self.state),
             },
             skipped: self.skipped,
         }
@@ -885,10 +987,6 @@ fn uuid_v7_order_key(id: &str) -> Option<String> {
         return None;
     }
     Some(parts.concat().to_ascii_lowercase())
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 #[cfg(test)]
@@ -1005,8 +1103,9 @@ mod tests {
                 format!("{SID}:5000:500:2000:150"),
                 // A compaction whose token_count never advanced the totals.
                 format!("{SID}:rec:resp_compact_1"),
-                // resp_2's record is confirmed by its token_count: once.
-                format!("{SID}:7000:600:3500:150"),
+                // resp_2's record is confirmed by its token_count: once,
+                // under the record's key.
+                format!("{SID}:rec:resp_2"),
             ]
         );
         let t: Vec<_> = out.events.iter().map(|e| e.tokens).collect();
@@ -1058,7 +1157,7 @@ mod tests {
         let path = dir.path().join(format!("{ROLLOUT}.jsonl"));
 
         // Every split point, including mid-line ones.
-        for cut in (1..content.len()).step_by(97) {
+        for cut in 0..=content.len() {
             std::fs::write(&path, &content[..cut]).unwrap();
             let first = CodexParser.parse(&path, None).unwrap();
             std::fs::write(&path, &content).unwrap();
@@ -1128,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn fork_replay_is_skipped_and_scoped_to_parent() {
+    fn fork_replay_is_skipped_and_child_activity_is_scoped_to_the_child() {
         let parent = "01a00000-0000-7000-8000-0000000000aa";
         let child = "01a00001-0000-7000-8000-0000000000bb";
         let dir = tempfile::tempdir().unwrap();
@@ -1149,10 +1248,192 @@ mod tests {
             ],
         );
         let out = CodexParser.parse(&path, None).unwrap();
-        assert_eq!(keys(&out), [format!("{parent}:1500:20:0:0")]);
+        // Past the inherited baseline: the child's own call, under its own
+        // scope, so an identical parent call can't collapse into it.
+        assert_eq!(keys(&out), [format!("{parent}:fork:{child}:1500:20:0:0")]);
         assert_eq!(out.events[0].tokens, tb(500, 10, 0, 0));
         assert_eq!(out.events[0].model, "gpt-5.1");
         assert_eq!(out.events[0].session_id.as_deref(), Some(child));
+    }
+
+    #[test]
+    fn fork_without_a_known_baseline_keeps_the_parent_scope() {
+        // Legacy fork: no replayed token_count before the first turn, so
+        // copied history is indistinguishable from the child's own and must
+        // keep dedupe-compatible parent keys.
+        let parent = "01a00000-0000-7000-8000-0000000000aa";
+        let child = "01a00001-0000-7000-8000-0000000000bb";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-child.jsonl");
+        write_lines(
+            &path,
+            &[
+                meta(child, &format!(r#","forked_from_id":"{parent}""#)),
+                turn_context("t1", "gpt-5"),
+                token_count(2, Some(usage(1000, 0, 10, 0)), Some(usage(1000, 0, 10, 0))),
+            ],
+        );
+        let out = CodexParser.parse(&path, None).unwrap();
+        assert_eq!(keys(&out), [format!("{parent}:1000:10:0:0")]);
+    }
+
+    fn record(sec: u32, turn: &str, resp: &str, i: u64, o: u64) -> String {
+        format!(
+            r#"{{"timestamp":"2026-11-03T11:00:{sec:02}.000Z","type":"token_usage_record","payload":{{"thread_id":"s1","turn_id":"{turn}","response_id":"{resp}","usage":{{"input_tokens":{i},"output_tokens":{o}}}}}}}"#
+        )
+    }
+
+    fn task_started(sec: u32, turn: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-11-03T11:00:{sec:02}.000Z","type":"event_msg","payload":{{"type":"task_started","turn_id":"{turn}"}}}}"#
+        )
+    }
+
+    /// Store-side merge of one parse's events into `rows` (MAX per field).
+    fn merge_into(rows: &mut HashMap<String, TokenBreakdown>, events: &[UsageEvent]) {
+        for e in events {
+            let r = rows.entry(e.dedup_key.clone()).or_default();
+            *r = r.merge_max(&e.tokens);
+        }
+    }
+
+    #[test]
+    fn archived_record_pending_at_eof_is_counted_once() {
+        let head = [
+            meta("s1", ""),
+            turn_context("t1", "gpt-5"),
+            record(2, "t1", "r1", 600, 50),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let live = dir.path().join(format!("{ROLLOUT}.jsonl"));
+        let zst = dir.path().join(format!("{ROLLOUT}.jsonl.zst"));
+        write_lines(&live, &head);
+        let body = std::fs::read(&live).unwrap();
+        std::fs::write(&zst, zstd::encode_all(&body[..], 3).unwrap()).unwrap();
+
+        // The archive is parsed once: the record is counted at EOF.
+        let archived = CodexParser.parse(&zst, None).unwrap();
+        assert_eq!(keys(&archived), ["s1:rec:r1"]);
+        assert_eq!(archived.events[0].tokens, tb(600, 50, 0, 0));
+        assert_eq!(archived.events[0].model, "gpt-5");
+
+        // The live copy may still grow: nothing yet, the record is carried.
+        let first = CodexParser.parse(&live, None).unwrap();
+        assert!(first.events.is_empty());
+
+        // Its token_count arrives later, under the record's key: one row.
+        let mut lines = head.to_vec();
+        lines.push(token_count(
+            3,
+            Some(usage(600, 0, 50, 0)),
+            Some(usage(600, 0, 50, 0)),
+        ));
+        write_lines(&live, &lines);
+        let second = CodexParser.parse(&live, Some(&first.resume)).unwrap();
+        assert_eq!(keys(&second), ["s1:rec:r1"]);
+        let full = CodexParser.parse(&live, None).unwrap();
+        assert_eq!(full.events, second.events);
+
+        let mut rows = HashMap::new();
+        merge_into(&mut rows, &archived.events);
+        merge_into(&mut rows, &second.events);
+        merge_into(&mut rows, &full.events);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows["s1:rec:r1"], tb(600, 50, 0, 0));
+    }
+
+    #[test]
+    fn live_record_pending_at_eof_survives_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{ROLLOUT}.jsonl"));
+        let head = vec![
+            meta("s1", ""),
+            turn_context("t1", "gpt-5"),
+            record(2, "t1", "r1", 600, 50),
+        ];
+        write_lines(&path, &head);
+        let first = CodexParser.parse(&path, None).unwrap();
+        assert!(first.events.is_empty());
+
+        // A new turn starts without r1's token_count: r1 is counted alone,
+        // from the state carried in `Resume.state`.
+        let mut lines = head.clone();
+        lines.extend([task_started(5, "t2"), turn_context("t2", "gpt-5")]);
+        write_lines(&path, &lines);
+        let second = CodexParser.parse(&path, Some(&first.resume)).unwrap();
+        assert_eq!(keys(&second), ["s1:rec:r1"]);
+        assert_eq!(second.events[0].tokens, tb(600, 50, 0, 0));
+        assert_eq!(
+            second.events[0].ts_ms,
+            parse_rfc3339_ms("2026-11-03T11:00:02Z").unwrap()
+        );
+
+        // A late token_count for r1 is recognized as already counted.
+        lines.push(token_count(
+            6,
+            Some(usage(600, 0, 50, 0)),
+            Some(usage(600, 0, 50, 0)),
+        ));
+        write_lines(&path, &lines);
+        let third = CodexParser.parse(&path, Some(&second.resume)).unwrap();
+        assert!(third.events.is_empty());
+
+        // And a single pass agrees.
+        let full = CodexParser.parse(&path, None).unwrap();
+        assert_eq!(full.events, second.events);
+    }
+
+    #[test]
+    fn stale_resume_state_reparses_from_the_start() {
+        let full = CodexParser.parse(&live_fixture(), None).unwrap();
+        let content = std::fs::read(live_fixture()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{ROLLOUT}.jsonl"));
+        std::fs::write(&path, &content).unwrap();
+        let half = content.len() as u64 / 2;
+        let half = content[..half as usize]
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .unwrap() as u64
+            + 1;
+        let good = CodexParser.parse(&path, None).unwrap().resume.state;
+        let unversioned = br#"{"session_id":"x","usage_ordinal":3}"#.to_vec();
+        let future = String::from_utf8(good.clone())
+            .unwrap()
+            .replacen(&format!(r#""v":{STATE_VERSION}"#), r#""v":999"#, 1)
+            .into_bytes();
+        for state in [Vec::new(), b"not json".to_vec(), unversioned, future] {
+            let resume = Resume {
+                byte_offset: half,
+                state,
+            };
+            let out = CodexParser.parse(&path, Some(&resume)).unwrap();
+            assert_eq!(out.events, full.events);
+            assert_eq!(out.resume.byte_offset, content.len() as u64);
+        }
+        assert!(decode_state(&good).is_some());
+    }
+
+    #[test]
+    fn cache_write_beyond_uncached_input_does_not_underflow() {
+        let t = Totals {
+            input: 100,
+            output: 10,
+            cached: 90,
+            reasoning: 20,
+            cache_write: 500,
+        };
+        assert_eq!(
+            t.tokens(),
+            TokenBreakdown {
+                input: 10,
+                output: 0,
+                reasoning: 10,
+                cache_read: 90,
+                cache_write_5m: 500,
+                cache_write_1h: 0,
+            }
+        );
     }
 
     #[test]
@@ -1172,6 +1453,32 @@ mod tests {
     }
 
     #[test]
+    fn absurd_counts_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-x.jsonl");
+        write_lines(
+            &path,
+            &[
+                meta("s1", ""),
+                turn_context("t1", "gpt-5"),
+                token_count(2, Some(usage(100, 0, 10, 0)), Some(usage(100, 0, 10, 0))),
+                // A saturated float in `last`: the whole snapshot is dropped.
+                token_count(
+                    3,
+                    Some(usage(200, 0, 20, 0)),
+                    Some(r#"{"input_tokens":1e300,"output_tokens":10}"#.into()),
+                ),
+                r#"{"timestamp":"2026-11-03T11:00:04.000Z","type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r9","usage":{"input_tokens":18446744073709551615,"output_tokens":1}}}"#.into(),
+                token_count(5, Some(usage(300, 0, 30, 0)), Some(usage(100, 0, 10, 0))),
+            ],
+        );
+        let out = CodexParser.parse(&path, None).unwrap();
+        assert_eq!(out.skipped, 2);
+        let t: Vec<_> = out.events.iter().map(|e| e.tokens).collect();
+        assert_eq!(t, [tb(100, 10, 0, 0), tb(100, 10, 0, 0)]);
+    }
+
+    #[test]
     fn corrupt_zst_is_a_format_error() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("rollout-x.jsonl.zst");
@@ -1188,7 +1495,7 @@ mod tests {
     fn real_codex_summary() {
         let parser = CodexParser;
         let env = Env::from_process();
-        let mut all: HashMap<String, UsageEvent> = HashMap::new();
+        let mut events = Vec::new();
         let (mut files, mut skipped, mut errors) = (0, 0, 0);
         for root in parser.roots(&env) {
             for f in parser.discover_files(&root) {
@@ -1196,19 +1503,13 @@ mod tests {
                 match parser.parse(&f, None) {
                     Ok(out) => {
                         skipped += out.skipped;
-                        for e in out.events {
-                            all.entry(e.dedup_key.clone())
-                                .and_modify(|x| {
-                                    x.tokens = x.tokens.merge_max(&e.tokens);
-                                    x.ts_ms = x.ts_ms.min(e.ts_ms);
-                                })
-                                .or_insert(e);
-                        }
+                        events.extend(out.events);
                     }
                     Err(_) => errors += 1,
                 }
             }
         }
+        let all = crate::sources::util::store_merge(&events);
         println!(
             "files={files} errors={errors} skipped={skipped} events={}",
             all.len()
