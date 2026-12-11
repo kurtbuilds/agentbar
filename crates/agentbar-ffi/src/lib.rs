@@ -192,6 +192,23 @@ impl AgentBarCore {
         FolderSink::new(PathBuf::from(root))
     }
 
+    fn open_sink(root: &str) -> Box<dyn ArchiveSink> {
+        Box::new(Self::sink(root))
+    }
+
+    /// Absolute paths of the files still waiting to be copied.
+    fn pending_paths(report: &archive::PendingCopyReport) -> Vec<String> {
+        report
+            .outstanding
+            .iter()
+            .flat_map(|p| {
+                p.keys
+                    .iter()
+                    .map(|k| Path::new(&p.from).join(k).to_string_lossy().into_owned())
+            })
+            .collect()
+    }
+
     fn source_statuses(&self, count_files: bool) -> Result<Vec<CoreSourceStatus>> {
         let light = self.light();
         let settings = light.store().settings()?;
@@ -432,10 +449,35 @@ impl AgentBarCore {
     /// "Only on this Mac", local bookkeeping only).
     pub fn archive_status(&self, root: Option<String>) -> Result<CoreArchiveStatus> {
         let light = self.light();
-        match root {
-            Some(root) => Ok(light.archive_status(&Self::sink(&root))?.into()),
-            None => Ok(light.archive_status(&NoSink)?.into()),
+        let mut status: CoreArchiveStatus = match &root {
+            Some(root) => light.archive_status(&Self::sink(root))?.into(),
+            None => light.archive_status(&NoSink)?.into(),
+        };
+        let here = root.map(|r| Self::sink(&r).describe());
+        status.pending_copy = light
+            .pending_copies()?
+            .iter()
+            .filter(|p| Some(&p.from) != here.as_ref())
+            .map(|p| p.keys.len() as u64)
+            .sum();
+        Ok(status)
+    }
+
+    /// Absolute paths of the files in `root` that moving away from it would
+    /// leave behind because they are iCloud placeholders (other Macs' files
+    /// only). The app asks iCloud to download them before switching. Empty
+    /// if `root` can't be listed.
+    pub fn archive_not_local_paths(&self, root: String) -> Result<Vec<String>> {
+        let sink = Self::sink(&root);
+        if !sink.root().exists() {
+            return Ok(Vec::new());
         }
+        let keys =
+            archive::not_local_keys(&sink, self.light().store().machine_id()).unwrap_or_default();
+        Ok(keys
+            .iter()
+            .map(|k| sink.root().join(k).to_string_lossy().into_owned())
+            .collect())
     }
 
     /// What `root` holds, without writing anything.
@@ -468,8 +510,11 @@ impl AgentBarCore {
     /// `to_root` (`None`: no archive). SPEC §9.6: the existing files of
     /// `from_root` are copied first (other Macs' snapshots; this Mac's are
     /// rewritten from the database), then the setting switches and this
-    /// Mac's history is pushed. A `to_root` that can't be written fails with
-    /// [`CoreError::DestinationUnavailable`] and changes nothing.
+    /// Mac's history is pushed. Files of `from_root` that are still iCloud
+    /// placeholders are remembered and copied by a later
+    /// [`AgentBarCore::archive_pull`] once downloaded; nothing is ever
+    /// removed from `from_root`. A `to_root` that can't be written fails
+    /// with [`CoreError::DestinationUnavailable`] and changes nothing.
     pub fn set_archive_destination(
         &self,
         destination: String,
@@ -481,6 +526,7 @@ impl AgentBarCore {
             copied: 0,
             already_there: 0,
             not_local: 0,
+            not_local_paths: Vec::new(),
             push: None,
         };
         let Some(to_root) = to_root else {
@@ -498,9 +544,14 @@ impl AgentBarCore {
                 let copy = archive::copy_archive(&from, &to, writer.store().machine_id())?;
                 report.copied = copy.copied;
                 report.already_there = copy.already_there;
-                report.not_local = copy.not_local.len() as u64;
+                writer.add_pending_copy(&from.describe(), &copy.not_local)?;
             }
         }
+        // Also what earlier switches left behind (and is downloaded by now).
+        let pending = writer.copy_pending(&to, &Self::open_sink)?;
+        report.copied += pending.copied;
+        report.not_local = pending.outstanding_files();
+        report.not_local_paths = Self::pending_paths(&pending);
         writer.store().mark_owned_months_dirty()?;
         writer
             .store()
@@ -513,10 +564,23 @@ impl AgentBarCore {
 
     /// Import other Macs' snapshots from `root` (the restore, on an empty
     /// database).
+    ///
+    /// First copies files that earlier destination changes left behind as
+    /// iCloud placeholders, if they have been downloaded since, so the pull
+    /// imports them too.
     pub fn archive_pull(&self, root: String) -> Result<CorePullReport> {
         let sink = Self::sink(&root);
-        let report = self.writer().archive_pull(&sink)?;
-        Ok(CorePullReport::new(report, sink.root()))
+        let writer = self.writer();
+        let pending = if sink.available() {
+            writer.copy_pending(&sink, &Self::open_sink)?
+        } else {
+            Default::default()
+        };
+        let report = writer.archive_pull(&sink)?;
+        let mut out = CorePullReport::new(report, sink.root());
+        out.pending_copied = pending.copied;
+        out.pending_copy_paths = Self::pending_paths(&pending);
+        Ok(out)
     }
 }
 

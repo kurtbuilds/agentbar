@@ -94,6 +94,10 @@ actor MockUsageProvider: UsageProvider {
     private var archiveError: String?
     private var lastScan: Date?
     private var scanGap: DateInterval?
+    /// Other Macs' files in the iCloud archive that are still placeholders.
+    private var iCloudPlaceholders = 0
+    /// Files a move away from iCloud Drive left behind (like the core's pending copies).
+    private var awaitingCopy = 0
 
     /// - Parameters:
     ///   - latency: Simulated time per query; previews and tests pass `.zero`.
@@ -704,7 +708,9 @@ actor MockUsageProvider: UsageProvider {
             destination: archiveDestination, location: location(of: archiveDestination),
             availability: availability(of: archiveDestination), lastPush: lastPush, lastPull: lastPull,
             lastError: archiveError, machines: machines, hasExistingArchive: !machines.isEmpty,
-            filesNotDownloaded: 0, lastScan: lastScan, scanGap: scanGap)
+            filesNotDownloaded: archiveDestination == .iCloudDrive ? iCloudPlaceholders : 0,
+            filesAwaitingCopy: archiveDestination == .thisMacOnly ? 0 : awaitingCopy,
+            lastScan: lastScan, scanGap: scanGap)
     }
 
     func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe {
@@ -721,27 +727,41 @@ actor MockUsageProvider: UsageProvider {
         return ArchiveProbe(destination: destination, availability: availability, existing: existing)
     }
 
-    func setArchiveDestination(_ destination: ArchiveDestination) async throws {
+    func setArchiveDestination(
+        _ destination: ArchiveDestination, progress: @escaping @Sendable (Int) -> Void
+    ) async throws -> ArchiveMoveReport {
         guard destination.isSupported else { throw ArchiveError.unsupportedDestination }
-        guard destination != archiveDestination else { return }
+        guard destination != archiveDestination else { return ArchiveMoveReport() }
         if destination != .thisMacOnly, let reason = availability(of: destination).unavailableReason {
             throw ArchiveError.destinationUnavailable(reason)
         }
+        // Moving away from iCloud: placeholders "don't download" in time and are left pending.
+        let leaving = archiveDestination == .iCloudDrive && destination != .thisMacOnly ? iCloudPlaceholders : 0
+        if leaving > 0 { progress(leaving) }
         // Copy the existing archive files over before switching (simulated).
         try await latency(ingestLatency)
         let old = archives[archiveDestination] ?? []
         archiveDestination = destination
         lastPull = nil
         archiveError = nil
+        // Back in iCloud Drive, the left-behind files are there already.
+        awaitingCopy = destination == .iCloudDrive ? 0 : awaitingCopy + leaving
         guard destination != .thisMacOnly else {
             lastPush = nil
-            return
+            return ArchiveMoveReport()
         }
         var merged = archives[destination] ?? []
         for m in old where !merged.contains(where: { $0.id == m.id }) { merged.append(m) }
         archives[destination] = merged
         if ingested { push() } else { lastPush = nil }
+        return ArchiveMoveReport(copied: old.count, awaitingDownload: awaitingCopy)
     }
+
+    /// Simulates "Optimize Mac Storage": `count` of other Macs' files in iCloud are placeholders.
+    func setICloudPlaceholders(_ count: Int) { iCloudPlaceholders = count }
+
+    /// Simulates iCloud finishing its downloads: the next pull copies what a move left behind.
+    func finishICloudDownloads() { iCloudPlaceholders = 0 }
 
     func backUpNow() async throws -> ArchivePushReport {
         try reachableDestination()
@@ -762,6 +782,8 @@ actor MockUsageProvider: UsageProvider {
         }
         lastPull = nowProvider()
         archiveError = nil
+        // Like the core: left-behind files are copied once iCloud has downloaded them.
+        if iCloudPlaceholders == 0 { awaitingCopy = 0 }
         return ArchivePullReport(importedEvents: imported, machines: others.count, finishedAt: nowProvider())
     }
 

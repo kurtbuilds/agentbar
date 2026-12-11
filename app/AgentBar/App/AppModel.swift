@@ -146,6 +146,8 @@ final class AppModel {
     private(set) var archiveActivity: ArchiveActivity?
     /// The last archive action's failure (switching, backing up, restoring), for Settings.
     private(set) var archiveActionError: String?
+    /// While switching destinations: other Macs' files still downloading from iCloud.
+    private(set) var archiveDownloadsRemaining: Int?
     /// Whether iCloud Drive is on (re-checked whenever the archive status loads).
     private(set) var iCloudAvailable: Bool
     /// `ArchiveNotice.id`s the user dismissed. Persisted; pruned once their condition ends.
@@ -596,12 +598,19 @@ final class AppModel {
         }
     }
 
-    /// Switches the archive destination (the core copies the existing files first).
+    /// Switches the archive destination (the core copies the existing files first). While other
+    /// Macs' files are downloading from iCloud for the copy, `archiveDownloadsRemaining` counts
+    /// them; any still missing afterwards show up as `ArchiveStatus.filesAwaitingCopy`.
     @discardableResult
     func setArchiveDestination(_ destination: ArchiveDestination) async -> Bool {
         let ok = await archiveOperation(.switching) { provider in
-            try await provider.setArchiveDestination(destination)
+            try await provider.setArchiveDestination(destination) { remaining in
+                Task { @MainActor in
+                    if self.archiveActivity == .switching { self.archiveDownloadsRemaining = remaining }
+                }
+            }
         }
+        archiveDownloadsRemaining = nil
         await reloadArchive()
         return ok
     }

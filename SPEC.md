@@ -214,7 +214,7 @@ AgentBar/
 
 **Restore.** If the local DB is empty and the destination holds an archive, onboarding offers "Restore history (N Macs, since May 2026)" and imports everything before the first scan of local logs. The same applies after the local DB is deleted on an existing Mac. A restore is simply a pull into an empty database. The new database has a new `machine_id`, so the Mac's own old folder is imported like any other machine's. `ArchiveStatus` reports `local_events` and the machines found, which is enough to make the offer.
 
-**iCloud specifics.** With "Optimize Mac Storage", files can be evicted to `.icloud` placeholders. `list` reports them as not local and `get` reports `NotLocal`. The pull lists their keys in `PullReport.not_local` without recording them, the app asks the system to download them (`FileManager.startDownloadingUbiquitousItem`), and the next pull retries. Pushes don't depend on download state.
+**iCloud specifics.** With "Optimize Mac Storage", files can be evicted to `.icloud` placeholders. `list` reports them as not local and `get` reports `NotLocal`. The pull lists their keys in `PullReport.not_local` without recording them, the app asks the system to download them (`FileManager.startDownloadingUbiquitousItem`), and the next pull retries. Pushes don't depend on download state. When the user switches away from a destination, the app first asks iCloud to download the other Macs' placeholder files there and waits up to 45 s (showing how many are left). Files still not local are not dropped: their keys are remembered in `setting` (`archive.pending_copy`, per old destination) and each later pull first copies those that have downloaded to the current destination (switching back to the old destination clears them). Settings → Archive shows how many are still waiting. Nothing is ever removed from the old destination.
 
 **Rebuild without loss.** Locally ingested events record `origin_file` (16 hex digits of FNV-1a over the canonical log path). The first log a row was seen in is kept; an imported row gets one when the same call is found in a local log. `rebuild_source` deletes only rows whose origin file is among the source's logs currently on disk, then re-ingests those files. Rows from deleted logs, rows imported from the archive, and rows stored before schema v3 that have not been re-parsed since (`origin_file` NULL) are untouched. A disabled source is not rebuilt.
 
@@ -396,7 +396,7 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
   - **Web service**: shown disabled as "Coming later".
   - **Only on this Mac**: allowed; explains that history is lost with the Mac.
   - If the chosen destination already holds an archive, offer **Restore history** (§4.1).
-- **Settings → Archive:** the same choice, plus last backup time, the Macs found in the archive, "Back up now", and "Show in Finder". Changing the destination copies the existing files to the new one before switching.
+- **Settings → Archive:** the same choice, plus last backup time, the Macs found in the archive, "Back up now", and "Show in Finder". Changing the destination copies the existing files to the new one before switching. Files still in iCloud as placeholders are downloaded first (bounded wait); any left are copied later (§4.1 iCloud specifics), and the confirmation and Settings say how many.
 - **Notices in the window** (dismissible until the condition changes):
   - destination unavailable (iCloud signed out, folder missing or read-only)
   - no successful backup for 7+ days

@@ -420,3 +420,90 @@ fn switching_destination_copies_then_pushes() {
         Some("local")
     );
 }
+
+#[test]
+fn icloud_placeholders_left_behind_by_a_switch_are_copied_once_downloaded() {
+    let a = Fx::new();
+    a.finish_onboarding();
+    a.core.ingest().unwrap();
+    let b = Fx::new();
+    b.finish_onboarding();
+    b.core.ingest().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let path = |p: &str| dest.path().join(p).to_string_lossy().into_owned();
+    let (old, new) = (path("old/AgentBar"), path("new/AgentBar"));
+    b.core
+        .set_archive_destination("old".into(), None, Some(old.clone()))
+        .unwrap();
+    a.core
+        .set_archive_destination("old".into(), None, Some(old.clone()))
+        .unwrap();
+
+    // iCloud evicts b's snapshots to placeholders (a stand-in: no real iCloud).
+    let b_dir = Path::new(&old)
+        .join("machines")
+        .join(b.core.archive_status(None).unwrap().machine_id);
+    let mut evicted = Vec::new();
+    for entry in std::fs::read_dir(&b_dir).unwrap() {
+        let p = entry.unwrap().path();
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if name.ends_with(".sqlite") {
+            let aside = dest.path().join(&name);
+            std::fs::rename(&p, &aside).unwrap();
+            std::fs::write(b_dir.join(format!(".{name}.icloud")), "plist").unwrap();
+            evicted.push((p, aside));
+        }
+    }
+    assert!(!evicted.is_empty());
+    let mut expected: Vec<String> = evicted
+        .iter()
+        .map(|(p, _)| p.to_string_lossy().into_owned())
+        .collect();
+    expected.sort();
+    let mut before = a.core.archive_not_local_paths(old.clone()).unwrap();
+    before.sort();
+    assert_eq!(before, expected);
+
+    // The switch copies what it can and remembers the rest.
+    let r = a
+        .core
+        .set_archive_destination("new".into(), Some(old.clone()), Some(new.clone()))
+        .unwrap();
+    assert_eq!(r.not_local, evicted.len() as u64);
+    let mut paths = r.not_local_paths.clone();
+    paths.sort();
+    assert_eq!(paths, expected);
+    let st = a.core.archive_status(Some(new.clone())).unwrap();
+    assert_eq!(st.pending_copy, evicted.len() as u64);
+    // A pull while they are still placeholders keeps them pending.
+    let pull = a.core.archive_pull(new.clone()).unwrap();
+    assert_eq!(pull.pending_copied, 0);
+    assert_eq!(pull.pending_copy_paths.len(), evicted.len());
+    // Nothing was removed from the old destination.
+    for (p, _) in &evicted {
+        let name = p.file_name().unwrap().to_string_lossy();
+        assert!(p.with_file_name(format!(".{name}.icloud")).exists());
+    }
+
+    // iCloud downloads them: the next pull copies and imports them.
+    for (p, aside) in &evicted {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        std::fs::rename(aside, p).unwrap();
+        std::fs::remove_file(p.with_file_name(format!(".{name}.icloud"))).unwrap();
+    }
+    let pull = a.core.archive_pull(new.clone()).unwrap();
+    assert_eq!(pull.pending_copied, evicted.len() as u64);
+    assert!(pull.pending_copy_paths.is_empty() && pull.errors.is_empty());
+    assert_eq!(pull.files_imported, evicted.len() as u64);
+    assert_eq!(
+        a.core
+            .archive_status(Some(new.clone()))
+            .unwrap()
+            .pending_copy,
+        0
+    );
+    for (p, _) in &evicted {
+        let key = p.strip_prefix(&old).unwrap();
+        assert!(Path::new(&new).join(key).exists());
+    }
+}

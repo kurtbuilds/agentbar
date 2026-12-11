@@ -82,7 +82,15 @@ protocol UsageProvider: Sendable {
     /// the existing archive files to the new place, then switches and pushes. An archive already
     /// at the new place is merged on the next pull. Throws `ArchiveError.unsupportedDestination`
     /// for `.webService` and `.destinationUnavailable` if the new place can't be written.
-    @concurrent func setArchiveDestination(_ destination: ArchiveDestination) async throws
+    ///
+    /// Other Macs' files in the old destination that are iCloud placeholders are downloaded
+    /// first, waiting a bounded time; `progress` gets the number still downloading. Any that
+    /// haven't arrived are remembered and copied by a later pull (`filesAwaitingCopy`). Nothing
+    /// is ever removed from the old destination.
+    @discardableResult
+    @concurrent func setArchiveDestination(
+        _ destination: ArchiveDestination, progress: @escaping @Sendable (Int) -> Void
+    ) async throws -> ArchiveMoveReport
     /// Pushes this Mac's changed months now ("Back up now").
     @discardableResult
     @concurrent func backUpNow() async throws -> ArchivePushReport
@@ -98,6 +106,11 @@ protocol UsageProvider: Sendable {
 
 extension UsageProvider {
     @concurrent func backUpInBackground() async throws -> ArchivePushReport? { try await backUpNow() }
+
+    @discardableResult
+    @concurrent func setArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveMoveReport {
+        try await setArchiveDestination(destination, progress: { _ in })
+    }
 }
 
 /// Runs blocking work (synchronous Rust/UniFFI calls) on a dedicated dispatch queue and suspends

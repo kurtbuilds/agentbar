@@ -138,8 +138,13 @@ struct ArchiveStatus: Hashable, Sendable {
     var machines: [ArchiveMachine]
     /// The destination holds archived history (from this or other Macs).
     var hasExistingArchive: Bool
-    /// iCloud placeholders (`.icloud`) waiting to download before the next pull can import them.
+    /// Other Macs' snapshots here that are iCloud placeholders (`.icloud`), waiting to download
+    /// before the next pull can import them (or a destination change can copy them).
     var filesNotDownloaded: Int = 0
+    /// Files a destination change couldn't copy from the old (iCloud) destination because they
+    /// hadn't downloaded yet. The core remembers them and the next pulls copy them here once
+    /// iCloud has them; nothing is removed from the old destination.
+    var filesAwaitingCopy: Int = 0
     /// The most recent ingest of local logs.
     var lastScan: Date?
     /// The most recent stretch of 25+ days without an ingest (SPEC §4.1 Health): AgentBar wasn't
@@ -156,6 +161,23 @@ struct ArchiveStatus: Hashable, Sendable {
     func effectiveAvailability(iCloudAvailable: Bool) -> ArchiveAvailability {
         if destination == .iCloudDrive && !iCloudAvailable { return .unavailable(.iCloudDriveOff) }
         return availability
+    }
+}
+
+/// The outcome of a destination change.
+struct ArchiveMoveReport: Hashable, Sendable {
+    /// Other Macs' files copied from the old destination.
+    var copied: Int = 0
+    /// Files still iCloud placeholders after the wait; copied later, once downloaded.
+    var awaitingDownload: Int = 0
+}
+
+extension ArchiveStatus {
+    /// "N files from other Macs are still downloading from iCloud."
+    static func stillDownloadingText(_ count: Int) -> String {
+        count == 1
+            ? "1 file from another Mac is still downloading from iCloud."
+            : "\(count) files from other Macs are still downloading from iCloud."
     }
 }
 
@@ -220,5 +242,36 @@ struct ICloudDriveCheck: Sendable {
         case "off": .fixed(false)
         default: fallback
         }
+    }
+}
+
+// MARK: - iCloud downloads
+
+/// Asks iCloud Drive to download placeholder files ("Optimize Mac Storage"), behind a seam so
+/// tests never touch iCloud. Used before switching away from iCloud Drive (so other Macs'
+/// history can be copied) and for snapshots a pull couldn't read yet.
+struct ICloudDownloads: Sendable {
+    /// Requests the download of these absolute paths. Returns `false` if none of them can be
+    /// downloaded (not in iCloud Drive, or a relocated development run), so waiting is pointless.
+    let request: @Sendable ([String]) -> Bool
+    /// How long a destination change waits for the requested files.
+    var timeout: Duration = .seconds(45)
+    /// How often it checks whether they have arrived.
+    var pollInterval: Duration = .seconds(1)
+
+    /// `FileManager.startDownloadingUbiquitousItem`. Does nothing in a relocated run: its
+    /// stand-in iCloud Drive folder isn't ubiquitous.
+    static func system(_ paths: AppPaths) -> ICloudDownloads {
+        let relocated = paths.isRelocated
+        return ICloudDownloads(request: { list in
+            guard !relocated else { return false }
+            var requested = false
+            for path in list {
+                if (try? FileManager.default.startDownloadingUbiquitousItem(at: URL(fileURLWithPath: path))) != nil {
+                    requested = true
+                }
+            }
+            return requested
+        })
     }
 }
