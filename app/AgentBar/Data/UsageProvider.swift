@@ -64,6 +64,11 @@ protocol UsageProvider: Sendable {
     /// Settings persisted by the core (including whether onboarding finished).
     @concurrent func settings() async throws -> AppSettings
     @concurrent func updateSettings(_ settings: AppSettings) async throws
+    /// Applies a downloaded models.dev `api.json` (SPEC §5): merged over the current prices
+    /// (models that disappeared keep their price), costs recomputed. Records the refresh time.
+    /// Returns whether any price changed. Invalid data throws and changes nothing.
+    @discardableResult
+    @concurrent func applyModelsDev(_ json: Data) async throws -> Bool
 
     // MARK: Archive (SPEC §4.1, §9.6)
 

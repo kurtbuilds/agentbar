@@ -24,6 +24,17 @@ struct AppPaths: Sendable, Equatable {
 
     var database: URL { dataDirectory.appending(path: "agentbar.sqlite") }
 
+    /// `~/Library/Caches/AgentBar` (`<path>/Caches` when relocated).
+    var cachesDirectory: URL {
+        isRelocated
+            ? dataDirectory.appending(path: "Caches", directoryHint: .isDirectory)
+            : FileManager.default.homeDirectoryForCurrentUser
+                .appending(path: "Library/Caches/AgentBar", directoryHint: .isDirectory)
+    }
+
+    /// The last models.dev download (SPEC §5).
+    var modelsDevCache: URL { cachesDirectory.appending(path: "models-dev.json") }
+
     static let realICloudDriveRoot = FileManager.default.homeDirectoryForCurrentUser
         .appending(path: "Library/Mobile Documents/com~apple~CloudDocs", directoryHint: .isDirectory)
 

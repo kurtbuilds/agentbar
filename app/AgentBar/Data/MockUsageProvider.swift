@@ -561,7 +561,21 @@ actor MockUsageProvider: UsageProvider {
 
     func settings() async throws -> AppSettings { appSettings }
 
-    func updateSettings(_ settings: AppSettings) async throws { appSettings = settings }
+    func updateSettings(_ settings: AppSettings) async throws {
+        // The refresh time belongs to the price refresh, like in the core.
+        let last = appSettings.lastPriceRefresh
+        appSettings = settings
+        appSettings.lastPriceRefresh = last
+    }
+
+    /// Accepts any JSON object; prices never change in the mock.
+    func applyModelsDev(_ json: Data) async throws -> Bool {
+        guard (try? JSONSerialization.jsonObject(with: json)) is [String: Any] else {
+            throw CocoaError(.coderReadCorrupt)
+        }
+        appSettings.lastPriceRefresh = nowProvider()
+        return false
+    }
 
     // MARK: - Archive
 

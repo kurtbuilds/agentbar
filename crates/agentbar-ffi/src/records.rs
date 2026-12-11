@@ -518,3 +518,20 @@ impl CorePullReport {
         }
     }
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+pub struct CorePriceRefresh {
+    pub changed: bool,
+    pub models: u64,
+    pub repriced: u64,
+}
+
+impl From<agentbar_core::pricing::PriceRefresh> for CorePriceRefresh {
+    fn from(r: agentbar_core::pricing::PriceRefresh) -> CorePriceRefresh {
+        CorePriceRefresh {
+            changed: r.changed,
+            models: r.models as u64,
+            repriced: r.repriced,
+        }
+    }
+}

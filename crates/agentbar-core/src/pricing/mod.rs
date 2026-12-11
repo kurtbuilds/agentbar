@@ -18,6 +18,7 @@
 //! priority service tier) is priced as the base model times
 //! [`PRIORITY_MULTIPLIER`], long-context tier included, like tokscale.
 
+mod refresh;
 mod resolve;
 
 /// Appended by parsers to the model id of a call made on the priority
@@ -26,6 +27,8 @@ pub const PRIORITY_SUFFIX: &str = " (priority)";
 
 /// Priority processing costs twice the standard rate.
 pub const PRIORITY_MULTIPLIER: f64 = 2.0;
+
+pub use refresh::{PriceRefresh, PriceRefreshError};
 
 use crate::model::TokenBreakdown;
 use serde::Deserialize;

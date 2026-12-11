@@ -155,6 +155,12 @@ final class RustUsageProvider: UsageProvider {
         try await read { try $0.setSettings(settings: s) }
     }
 
+    @discardableResult
+    @concurrent func applyModelsDev(_ json: Data) async throws -> Bool {
+        let text = String(decoding: json, as: UTF8.self)
+        return try await write { try $0.refreshPrices(modelsDevJson: text) }.changed
+    }
+
     // MARK: Archive
 
     /// The archive folder (`…/AgentBar`) of `destination`; `nil` when there is none.
