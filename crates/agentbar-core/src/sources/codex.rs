@@ -15,8 +15,8 @@
 //! derived from the thread id and cumulative totals, never from the path.
 
 use super::util::{
-    dedup_paths, file_name_ends_with, for_each_line, io_err, json_count, mtime_ms, open_at,
-    parse_rfc3339_ms, walk_files,
+    contains, counts_plausible, dedup_paths, file_name_ends_with, for_each_line, io_err,
+    json_count, mtime_ms, open_at, parse_rfc3339_ms, walk_files,
 };
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
@@ -232,6 +232,17 @@ impl Totals {
             reasoning: n(&u.reasoning_output_tokens),
             cache_write: n(&u.cache_write_input_tokens),
         }
+    }
+
+    /// No counter is beyond [`super::util::MAX_TOKEN_COUNT`].
+    fn plausible(self) -> bool {
+        counts_plausible(&[
+            self.input,
+            self.output,
+            self.cached,
+            self.reasoning,
+            self.cache_write,
+        ])
     }
 
     fn same_counts(self, o: Totals) -> bool {
@@ -461,21 +472,26 @@ impl FileParser {
             if !self.state.fork_waiting && !from_other_thread {
                 // A record still pending never got its token_count.
                 self.emit_pending_record();
-                self.state.pending_record = payload
+                let usage = payload
                     .usage
                     .as_ref()
                     .filter(|u| u.has_counters())
-                    .map(|u| PendingRecord {
-                        usage: Totals::from_raw(u),
-                        ts_ms: ts,
-                        turn_id: payload
-                            .turn_id
-                            .clone()
-                            .or_else(|| self.state.current_turn_id.clone()),
-                        response_id: payload.response_id.clone(),
-                        model: extract_model(&payload),
-                        after_compacted: false,
-                    });
+                    .map(Totals::from_raw);
+                if usage.is_some_and(|u| !u.plausible()) {
+                    self.skipped += 1;
+                    return;
+                }
+                self.state.pending_record = usage.map(|usage| PendingRecord {
+                    usage,
+                    ts_ms: ts,
+                    turn_id: payload
+                        .turn_id
+                        .clone()
+                        .or_else(|| self.state.current_turn_id.clone()),
+                    response_id: payload.response_id.clone(),
+                    model: extract_model(&payload),
+                    after_compacted: false,
+                });
             }
             return;
         }
@@ -658,6 +674,16 @@ impl FileParser {
 
         let total = info.total_token_usage.as_ref().map(Totals::from_raw);
         let last = info.last_token_usage.as_ref().map(Totals::from_raw);
+        let reported = info
+            .total_token_usage
+            .as_ref()
+            .and_then(RawUsage::reported_total);
+        if total.into_iter().chain(last).any(|t| !t.plausible())
+            || reported.is_some_and(|r| !counts_plausible(&[r]))
+        {
+            self.skipped += 1;
+            return;
+        }
 
         // Forked children can replay several parent snapshots after their
         // own first turn_context; skip until totals move past the baseline.
@@ -885,10 +911,6 @@ fn uuid_v7_order_key(id: &str) -> Option<String> {
         return None;
     }
     Some(parts.concat().to_ascii_lowercase())
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 #[cfg(test)]
@@ -1169,6 +1191,32 @@ mod tests {
             ],
         );
         assert!(CodexParser.parse(&path, None).unwrap().events.is_empty());
+    }
+
+    #[test]
+    fn absurd_counts_are_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-x.jsonl");
+        write_lines(
+            &path,
+            &[
+                meta("s1", ""),
+                turn_context("t1", "gpt-5"),
+                token_count(2, Some(usage(100, 0, 10, 0)), Some(usage(100, 0, 10, 0))),
+                // A saturated float in `last`: the whole snapshot is dropped.
+                token_count(
+                    3,
+                    Some(usage(200, 0, 20, 0)),
+                    Some(r#"{"input_tokens":1e300,"output_tokens":10}"#.into()),
+                ),
+                r#"{"timestamp":"2026-11-03T11:00:04.000Z","type":"token_usage_record","payload":{"turn_id":"t1","response_id":"r9","usage":{"input_tokens":18446744073709551615,"output_tokens":1}}}"#.into(),
+                token_count(5, Some(usage(300, 0, 30, 0)), Some(usage(100, 0, 10, 0))),
+            ],
+        );
+        let out = CodexParser.parse(&path, None).unwrap();
+        assert_eq!(out.skipped, 2);
+        let t: Vec<_> = out.events.iter().map(|e| e.tokens).collect();
+        assert_eq!(t, [tb(100, 10, 0, 0), tb(100, 10, 0, 0)]);
     }
 
     #[test]

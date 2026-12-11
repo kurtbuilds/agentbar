@@ -67,20 +67,22 @@ pub struct TokenBreakdown {
 }
 
 impl TokenBreakdown {
-    /// Every token, including cache reads.
+    /// Every token, including cache reads. Saturates at `u64::MAX` instead of
+    /// overflowing (parsers reject absurd counts, but sums of many events must
+    /// never panic or wrap to zero).
     pub fn total(&self) -> u64 {
-        self.input
-            + self.output
-            + self.reasoning
-            + self.cache_read
-            + self.cache_write_5m
-            + self.cache_write_1h
+        self.metric_tokens().saturating_add(self.cache_read)
     }
 
     /// The "tokens" metric used by the gauge and by charts in Tokens mode:
     /// everything except cache reads, which would otherwise dominate (10–50x).
+    /// Saturating, like [`TokenBreakdown::total`].
     pub fn metric_tokens(&self) -> u64 {
-        self.total() - self.cache_read
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.reasoning)
+            .saturating_add(self.cache_write_5m)
+            .saturating_add(self.cache_write_1h)
     }
 
     /// Field-wise max. Used to merge duplicate records of the same call
@@ -101,16 +103,17 @@ impl TokenBreakdown {
     }
 }
 
+/// Field-wise saturating addition.
 impl std::ops::Add for TokenBreakdown {
     type Output = TokenBreakdown;
     fn add(self, o: TokenBreakdown) -> TokenBreakdown {
         TokenBreakdown {
-            input: self.input + o.input,
-            output: self.output + o.output,
-            reasoning: self.reasoning + o.reasoning,
-            cache_read: self.cache_read + o.cache_read,
-            cache_write_5m: self.cache_write_5m + o.cache_write_5m,
-            cache_write_1h: self.cache_write_1h + o.cache_write_1h,
+            input: self.input.saturating_add(o.input),
+            output: self.output.saturating_add(o.output),
+            reasoning: self.reasoning.saturating_add(o.reasoning),
+            cache_read: self.cache_read.saturating_add(o.cache_read),
+            cache_write_5m: self.cache_write_5m.saturating_add(o.cache_write_5m),
+            cache_write_1h: self.cache_write_1h.saturating_add(o.cache_write_1h),
         }
     }
 }
@@ -164,6 +167,17 @@ mod tests {
         let t = tb(1, 2, 3, 100, 4, 5);
         assert_eq!(t.total(), 115);
         assert_eq!(t.metric_tokens(), 15);
+    }
+
+    #[test]
+    fn arithmetic_saturates_instead_of_overflowing() {
+        let t = tb(u64::MAX, 1, 0, u64::MAX, u64::MAX, 0);
+        assert_eq!(t.total(), u64::MAX);
+        assert_eq!(t.metric_tokens(), u64::MAX);
+        assert!(!t.is_zero());
+        let mut sum = t;
+        sum += t;
+        assert_eq!(sum, tb(u64::MAX, 2, 0, u64::MAX, u64::MAX, 0));
     }
 
     #[test]

@@ -302,22 +302,37 @@ fn parses_tokens_model_and_workspace_from_db() {
 }
 
 #[test]
-fn overlarge_varint_token_counts_saturate() {
-    let usage = [
-        enc_varint(1, 1132),
-        enc_varint(2, u64::MAX),
-        enc_varint(3, u64::MAX),
-        enc_varint(4, u64::MAX),
-        enc_varint(9, u64::MAX),
-        enc_len(11, b"resp-overflow"),
-    ]
-    .concat();
-    let chat_model = [enc_len(4, &usage), enc_len(19, b"gemini-3-flash-a")].concat();
-    let e = parse_isolated_row(&enc_len(1, &chat_model), 1_000).expect("parses");
-    assert_eq!(e.tokens.input, u64::MAX);
-    assert_eq!(e.tokens.cache_write_5m, u64::MAX);
-    assert_eq!(e.tokens.reasoning, u64::MAX);
-    assert_eq!(e.tokens.output, 0); // #3 - #9 saturates instead of wrapping
+fn overlarge_varint_token_counts_are_skipped() {
+    // tokscale saturates these; we reject the row and count it as skipped,
+    // since a `u64::MAX` count would poison every sum (and can't be bound to
+    // a SQLite INTEGER).
+    let row = |counts: &[(u64, u64)], id: &str| {
+        let mut usage = enc_varint(1, 1132);
+        for &(f, v) in counts {
+            usage.extend(enc_varint(f, v));
+        }
+        usage.extend(enc_len(11, id.as_bytes()));
+        let chat_model = [enc_len(4, &usage), enc_len(19, b"gemini-3-flash-a")].concat();
+        enc_len(1, &chat_model)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("overflow.db");
+    write_conversation(
+        &path,
+        &[
+            row(
+                &[(2, u64::MAX), (3, u64::MAX), (4, u64::MAX), (9, u64::MAX)],
+                "resp-overflow",
+            ),
+            row(&[(5, 1_000_000_000_001)], "resp-just-over"),
+            row(&[(2, 1_000_000_000_000), (10, 7)], "resp-at-bound"),
+        ],
+    );
+    let out = AntigravityParser.parse(&path, None).unwrap();
+    assert_eq!(out.skipped, 2);
+    assert_eq!(out.events.len(), 1);
+    assert_eq!(out.events[0].dedup_key, "resp-at-bound");
+    assert_eq!(out.events[0].tokens.input, 1_000_000_000_000);
 }
 
 #[test]

@@ -13,8 +13,8 @@
 //! global and duplicates are merged with a per-field max.
 
 use super::util::{
-    dedup_paths, file_name_ends_with, for_each_line, io_err, json_count, mtime_ms, open_at,
-    parse_rfc3339_ms, walk_files,
+    contains, counts_plausible, dedup_paths, file_name_ends_with, for_each_line, io_err,
+    json_count, mtime_ms, open_at, parse_rfc3339_ms, walk_files,
 };
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
@@ -146,11 +146,22 @@ impl Usage {
             output: json_count(u.get("output_tokens")).unwrap_or(0),
             cache_read: read.unwrap_or(0),
             // Only the split present: its sum is the total.
-            cache_write: total.unwrap_or(w5m.unwrap_or(0) + w1h.unwrap_or(0)),
+            cache_write: total.unwrap_or(w5m.unwrap_or(0).saturating_add(w1h.unwrap_or(0))),
             cache_write_1h: w1h.unwrap_or(0),
             split: read.is_some() || total.is_some(),
             has_input: input.is_some(),
         }
+    }
+
+    /// No counter is beyond [`super::util::MAX_TOKEN_COUNT`].
+    fn plausible(&self) -> bool {
+        counts_plausible(&[
+            self.input,
+            self.output,
+            self.cache_read,
+            self.cache_write,
+            self.cache_write_1h,
+        ])
     }
 
     /// tokscale `merge_claude_duplicate`: per-field max, except that `input`
@@ -246,6 +257,10 @@ impl FileState {
             return;
         };
         let usage = Usage::from_json(usage_json);
+        if !usage.plausible() {
+            self.skipped += 1;
+            return;
+        }
         let ts = line.timestamp.as_deref().and_then(parse_rfc3339_ms);
 
         let key = match (&message.id, &line.request_id) {
@@ -304,6 +319,10 @@ impl FileState {
                     continue;
                 }
                 let adv_usage = Usage::from_json(it);
+                if !adv_usage.plausible() {
+                    self.skipped += 1;
+                    continue;
+                }
                 let adv_key = format!("{key}:advisor:{n}");
                 if let Some(&i) = self.index.get(&adv_key) {
                     self.pending[i].usage.merge(&adv_usage);
@@ -343,10 +362,6 @@ impl FileState {
 
 fn is_synthetic_placeholder(model: &str) -> bool {
     model.trim().eq_ignore_ascii_case("<synthetic>")
-}
-
-fn contains(haystack: &[u8], needle: &[u8]) -> bool {
-    haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 #[cfg(test)]
@@ -518,6 +533,28 @@ mod tests {
             second.resume.byte_offset,
             std::fs::metadata(&path).unwrap().len()
         );
+    }
+
+    #[test]
+    fn absurd_counts_are_skipped_not_saturated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(
+            &path,
+            concat!(
+                r#"{"type":"assistant","timestamp":"2026-11-01T10:00:00Z","requestId":"r1","message":{"id":"m1","model":"claude-sonnet-4-5","usage":{"input_tokens":1e300,"output_tokens":2}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-11-01T10:00:00Z","requestId":"r2","message":{"id":"m2","model":"claude-sonnet-4-5","usage":{"input_tokens":1,"cache_creation":{"ephemeral_5m_input_tokens":18446744073709551615,"ephemeral_1h_input_tokens":18446744073709551615}}}}"#,
+                "\n",
+                r#"{"type":"assistant","timestamp":"2026-11-01T10:00:00Z","requestId":"r3","message":{"id":"m3","model":"claude-sonnet-4-5","usage":{"input_tokens":1000000000000,"output_tokens":2}}}"#,
+                "\n",
+            ),
+        )
+        .unwrap();
+        let out = parse_all(&path);
+        assert_eq!(out.skipped, 2);
+        let keys: Vec<_> = out.events.iter().map(|e| e.dedup_key.as_str()).collect();
+        assert_eq!(keys, ["m3:r3"]);
     }
 
     #[test]

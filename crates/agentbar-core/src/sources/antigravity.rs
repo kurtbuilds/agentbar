@@ -27,7 +27,7 @@
 use super::protobuf::{
     fixed64_field, message_field, non_empty_string_field, string_field, varint_field,
 };
-use super::util::{dedup_paths, file_name_ends_with, mtime_ms, walk_files};
+use super::util::{counts_plausible, dedup_paths, file_name_ends_with, mtime_ms, walk_files};
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
 use rusqlite::{Connection, OpenFlags};
@@ -83,11 +83,11 @@ impl SourceParser for AntigravityParser {
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
-        let events = parse_conn(&conn, &session_id, || mtime_ms(path)).map_err(fmt)?;
+        let (events, skipped) = parse_conn(&conn, &session_id, || mtime_ms(path)).map_err(fmt)?;
         Ok(ParseOutput {
             events,
             resume: Resume::default(),
-            skipped: 0,
+            skipped,
         })
     }
 }
@@ -164,10 +164,10 @@ fn parse_conn(
     conn: &Connection,
     session_id: &str,
     mtime: impl FnOnce() -> i64,
-) -> rusqlite::Result<Vec<UsageEvent>> {
+) -> rusqlite::Result<(Vec<UsageEvent>, u64)> {
     // Not an Antigravity generation database at all: nothing to read.
     if !table_exists(conn, "gen_metadata")? {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), 0));
     }
     let meta = read_trajectory_meta(conn)?;
     let steps = read_step_timestamps(conn)?;
@@ -196,15 +196,28 @@ fn parse_conn(
         now_ms: chrono::Utc::now().timestamp_millis(),
     };
     let mut seen = HashSet::new();
-    Ok(rows
-        .iter()
-        .enumerate()
-        .filter_map(|(n, (idx, blob))| parse_gen_metadata(blob, &ctx, &mut seen, *idx, n))
-        .collect())
+    let (mut events, mut skipped) = (Vec::new(), 0);
+    for (n, (idx, blob)) in rows.iter().enumerate() {
+        match decode_gen_row(blob, &ctx, &mut seen, *idx, n) {
+            GenRow::Event(e) => events.push(e),
+            GenRow::Ignored => {}
+            GenRow::Implausible => skipped += 1,
+        }
+    }
+    Ok((events, skipped))
 }
 
-/// One `gen_metadata` row → one event, or `None` for zero usage, an already
-/// seen response id, or an undecodable blob.
+enum GenRow {
+    Event(UsageEvent),
+    /// Zero usage, an already seen response id, or an undecodable blob.
+    Ignored,
+    /// A token count beyond [`super::util::MAX_TOKEN_COUNT`] (e.g. an
+    /// unset `-1` varint); counted in [`ParseOutput::skipped`].
+    Implausible,
+}
+
+/// One `gen_metadata` row → one event, or `None` (see [`decode_gen_row`]).
+#[cfg(test)]
 fn parse_gen_metadata(
     blob: &[u8],
     ctx: &GenContext<'_>,
@@ -212,8 +225,25 @@ fn parse_gen_metadata(
     gen_idx: Option<i64>,
     row: usize,
 ) -> Option<UsageEvent> {
-    let chat_model = message_field(blob, 1)?;
-    let usage = message_field(chat_model, 4)?;
+    match decode_gen_row(blob, ctx, seen_response_ids, gen_idx, row) {
+        GenRow::Event(e) => Some(e),
+        GenRow::Ignored | GenRow::Implausible => None,
+    }
+}
+
+fn decode_gen_row(
+    blob: &[u8],
+    ctx: &GenContext<'_>,
+    seen_response_ids: &mut HashSet<String>,
+    gen_idx: Option<i64>,
+    row: usize,
+) -> GenRow {
+    let Some(chat_model) = message_field(blob, 1) else {
+        return GenRow::Ignored;
+    };
+    let Some(usage) = message_field(chat_model, 4) else {
+        return GenRow::Ignored;
+    };
 
     let count = |f| varint_field(usage, f).unwrap_or(0);
     let input = count(2);
@@ -222,6 +252,16 @@ fn parse_gen_metadata(
     let cache_read = count(5);
     let reasoning = count(9);
     let response_output = count(10);
+    if !counts_plausible(&[
+        input,
+        total_output,
+        cache_write,
+        cache_read,
+        reasoning,
+        response_output,
+    ]) {
+        return GenRow::Implausible;
+    }
     let output = if response_output > 0 {
         response_output
     } else {
@@ -235,8 +275,8 @@ fn parse_gen_metadata(
         cache_write_5m: cache_write,
         cache_write_1h: 0,
     };
-    if input == 0 && output == 0 && reasoning == 0 && cache_read == 0 && cache_write == 0 {
-        return None;
+    if tokens.is_zero() {
+        return GenRow::Ignored;
     }
 
     let response_id = string_field(usage, 11)
@@ -245,7 +285,7 @@ fn parse_gen_metadata(
     if let Some(id) = response_id
         && !seen_response_ids.insert(id.to_string())
     {
-        return None;
+        return GenRow::Ignored;
     }
 
     // Layouts 1–2, then layout 3 (steps table), then the session fallback.
@@ -270,7 +310,7 @@ fn parse_gen_metadata(
         (None, None) => format!("{}:row{row}", ctx.session_id),
     };
 
-    Some(UsageEvent {
+    GenRow::Event(UsageEvent {
         source: SourceKind::Antigravity,
         dedup_key,
         ts_ms,

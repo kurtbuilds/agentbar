@@ -88,8 +88,28 @@ pub(crate) fn mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+/// Largest token count accepted for a single counter of a single record.
+///
+/// 10^12 tokens is far beyond any real call or session (the largest context
+/// windows are ~10^6), yet small enough that sums over millions of events stay
+/// far below both `u64::MAX` and SQLite's signed 64-bit INTEGER. A record with
+/// any counter above it is corrupt (or a saturated float, or a `-1` varint)
+/// and is counted in [`crate::ParseOutput::skipped`] instead of being emitted.
+pub(crate) const MAX_TOKEN_COUNT: u64 = 1_000_000_000_000;
+
+/// True if every count is at most [`MAX_TOKEN_COUNT`].
+pub(crate) fn counts_plausible(counts: &[u64]) -> bool {
+    counts.iter().all(|&c| c <= MAX_TOKEN_COUNT)
+}
+
+/// Byte-substring search, used as a cheap pre-filter before JSON decoding.
+pub(crate) fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// A JSON number as a non-negative count; strings, negatives and other types
-/// count as absent. Floats are truncated.
+/// count as absent. Floats are truncated, and huge ones saturate to
+/// `u64::MAX`, so callers must check [`counts_plausible`].
 pub(crate) fn json_count(v: Option<&Value>) -> Option<u64> {
     let v = v?;
     v.as_u64()
@@ -183,5 +203,21 @@ mod tests {
         assert_eq!(json_count(Some(&json!(2.9))), Some(2));
         assert_eq!(json_count(Some(&json!("5"))), None);
         assert_eq!(json_count(None), None);
+        assert_eq!(json_count(Some(&json!(1e300))), Some(u64::MAX));
+    }
+
+    #[test]
+    fn plausibility_bound() {
+        assert!(counts_plausible(&[]));
+        assert!(counts_plausible(&[0, MAX_TOKEN_COUNT]));
+        assert!(!counts_plausible(&[1, MAX_TOKEN_COUNT + 1]));
+        assert!(!counts_plausible(&[u64::MAX]));
+    }
+
+    #[test]
+    fn contains_finds_substrings() {
+        assert!(contains(b"abc", b"bc"));
+        assert!(!contains(b"abc", b"cd"));
+        assert!(!contains(b"", b"a"));
     }
 }
