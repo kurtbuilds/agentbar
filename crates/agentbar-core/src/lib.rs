@@ -10,6 +10,7 @@
 pub mod model;
 pub mod parser;
 pub mod query;
+pub mod store;
 pub mod time;
 
 pub use model::{SourceKind, TokenBreakdown, UsageEvent};
@@ -18,4 +19,5 @@ pub use query::{
     Amount, DateRange, DayPoint, Filter, Gauge, GaugeMode, HeatCell, Metric, ProjectRow,
     SourceAmount, Summary, WeekPoint, WeekdayPoint,
 };
+pub use store::{Store, StoreError};
 pub use time::DayBoundary;
