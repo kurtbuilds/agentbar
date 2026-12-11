@@ -94,6 +94,10 @@ final class AppModel {
         let defaults = UserDefaults.standard
         self.unit = defaults.string(forKey: Keys.unit).flatMap(DisplayUnit.init(rawValue:)) ?? .cost
         self.range = defaults.string(forKey: Keys.range).flatMap(UsageRange.init(rawValue:)) ?? .threeMonths
+        // Debug: `-AgentBarSelect codex` preselects a sidebar row (for screenshots).
+        if let id = defaults.string(forKey: "AgentBarSelect").flatMap(SourceID.init(rawValue:)) {
+            self.selection = .source(id)
+        }
     }
 
     var enabledSources: [SourceStatus] { sources.filter(\.enabled) }

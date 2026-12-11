@@ -32,6 +32,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = MainMenu.build(target: self)
+        // Debug: force an appearance for screenshots (`-AgentBarAppearance light|dark`).
+        switch UserDefaults.standard.string(forKey: "AgentBarAppearance") {
+        case "light": NSApp.appearance = NSAppearance(named: .aqua)
+        case "dark": NSApp.appearance = NSAppearance(named: .darkAqua)
+        default: break
+        }
         setUpStatusItem()
         observeGauge()
         Task { await model.reload() }
@@ -146,10 +152,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.title = "AgentBar"
         window.isReleasedWhenClosed = false
         window.toolbarStyle = .unified
-        window.contentMinSize = NSSize(width: 760, height: 520)
+        window.contentMinSize = NSSize(width: 860, height: 560)
         window.setContentSize(NSSize(width: 1040, height: 760))
         window.center()
         window.setFrameAutosaveName("MainWindow")
+        // Debug: `-AgentBarWindowSize 1100x1600` for full-page screenshots.
+        if let spec = UserDefaults.standard.string(forKey: "AgentBarWindowSize") {
+            let parts = spec.split(separator: "x").compactMap { Double($0) }
+            if parts.count == 2 {
+                window.setFrame(NSRect(x: 40, y: 0, width: parts[0], height: parts[1]), display: true)
+            }
+        }
         return window
     }
 
