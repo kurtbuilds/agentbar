@@ -8,13 +8,13 @@
 //! 2. [`GaugeMode::Trailing7d`]: ≥ 1 active day in the trailing 7 → their mean.
 //! 3. [`GaugeMode::TimeOfDay`]: fill = elapsed fraction of the logical day.
 //!
-//! "Active" is judged in the requested metric: in cost mode a day whose usage
-//! is entirely unpriced counts as a zero day.
+//! "Active" is [`crate::aggregate::is_active`] in the requested metric (the
+//! same rule as the weekday chart): in cost mode a day whose usage is entirely
+//! unpriced counts as a zero day.
 
-use crate::aggregate::{day_amounts, filter_sources};
-use crate::model::SourceKind;
+use crate::aggregate::{day_amounts, filter_sources, first_day, metric_value};
 use crate::query::{Filter, Gauge, GaugeMode, Metric};
-use crate::store::{Result, Store};
+use crate::store::{Queries, Result};
 use chrono::{Duration, NaiveDate};
 use std::collections::BTreeMap;
 
@@ -80,34 +80,23 @@ pub fn select_baseline(
     }
 }
 
-fn first_event_ms(store: &Store, sources: &[SourceKind]) -> Result<Option<i64>> {
-    let mut first: Option<i64> = None;
-    for k in sources {
-        if let Some((lo, _)) = store.event_ts_bounds(*k)? {
-            first = Some(first.map_or(lo, |f| f.min(lo)));
-        }
-    }
-    Ok(first)
-}
-
 /// The gauge at `now_ms`. `filter.source` selects one source (`None` =
 /// enabled sources); `filter.range` is ignored.
 pub fn gauge(
-    store: &Store,
+    q: &impl Queries,
     filter: &Filter,
     b: &crate::time::DayBoundary,
     now_ms: i64,
     metric: Metric,
 ) -> Result<Gauge> {
-    let sources = filter_sources(store, filter)?;
+    let sources = filter_sources(q, filter)?;
     let today = b.logical_day(now_ms);
     let since = today - Duration::days(WEEKDAY_WINDOW_DAYS.max(TRAILING_WINDOW_DAYS));
-    let values: BTreeMap<NaiveDate, f64> =
-        day_amounts(store, &sources, b, Some(since), Some(today))?
-            .into_iter()
-            .map(|(d, a)| (d, a.value(metric)))
-            .collect();
-    let first_day = first_event_ms(store, &sources)?.map(|ts| b.logical_day(ts));
+    let values: BTreeMap<NaiveDate, f64> = day_amounts(q, &sources, b, Some(since), Some(today))?
+        .into_iter()
+        .map(|(d, a)| (d, metric_value(&a, metric)))
+        .collect();
+    let first_day = first_day(q, &sources, b)?;
     let today_value = values.get(&today).copied().unwrap_or(0.0);
     let baseline = select_baseline(today, first_day, &values);
     let fill = match baseline.value {

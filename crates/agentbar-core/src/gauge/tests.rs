@@ -1,6 +1,7 @@
 use super::*;
+use crate::model::SourceKind;
 use crate::model::{TokenBreakdown, UsageEvent};
-use crate::store::EventRecord;
+use crate::store::{EventRecord, Store};
 use crate::time::DayBoundary;
 use chrono::{Datelike, TimeZone, Weekday};
 use chrono_tz::America::Los_Angeles;
@@ -40,14 +41,14 @@ fn use_at(s: &Store, source: SourceKind, ts: i64, cost: Option<f64>, tokens: u64
             },
         },
         project: None,
+        parser_version: 1,
     }])
     .unwrap();
-    s.conn
-        .execute(
-            "UPDATE usage_event SET cost_usd = ?1, price_version = 1 WHERE dedup_key = ?2",
-            rusqlite::params![cost, key],
-        )
-        .unwrap();
+    s.exec(
+        "UPDATE usage_event SET cost_usd = ?1, price_version = 1 WHERE dedup_key = ?2",
+        rusqlite::params![cost, key],
+    )
+    .unwrap();
 }
 
 /// Usage of `cost` dollars at noon on `day`.
