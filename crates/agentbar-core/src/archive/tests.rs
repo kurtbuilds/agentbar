@@ -597,3 +597,171 @@ fn switching_destination_copies_other_macs_and_repushes_own_history() {
     // Copying again copies nothing.
     assert_eq!(copy_archive(&old, &new, &b.id()).unwrap().copied, 0);
 }
+
+/// A folder sink in which some keys are "evicted" like iCloud placeholders:
+/// listed with `local: false`, and `get` reports `NotLocal`. Clones share the
+/// evicted set, so a test can "download" a key later.
+#[derive(Clone)]
+struct EvictingSink {
+    inner: FolderSink,
+    evicted: std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+}
+
+impl EvictingSink {
+    fn new(inner: FolderSink) -> EvictingSink {
+        EvictingSink {
+            inner,
+            evicted: Default::default(),
+        }
+    }
+    fn evict(&self, key: &str) {
+        self.evicted.lock().unwrap().insert(key.to_string());
+    }
+    fn download(&self, key: &str) {
+        self.evicted.lock().unwrap().remove(key);
+    }
+    fn is_evicted(&self, key: &str) -> bool {
+        self.evicted.lock().unwrap().contains(key)
+    }
+}
+
+impl ArchiveSink for EvictingSink {
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn available(&self) -> bool {
+        self.inner.available()
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        let mut all = self.inner.list(prefix)?;
+        for o in &mut all {
+            o.local = !self.is_evicted(&o.key);
+        }
+        Ok(all)
+    }
+    fn get(&self, key: &str, dest: &Path) -> Result<GetOutcome> {
+        if self.is_evicted(key) {
+            return Ok(GetOutcome::NotLocal);
+        }
+        self.inner.get(key, dest)
+    }
+    fn put_atomic(&self, key: &str, src: &Path) -> Result<()> {
+        self.inner.put_atomic(key, src)
+    }
+    fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key)
+    }
+}
+
+/// Two Macs back up to `old`; `a`'s November snapshot is then evicted.
+fn evicted_archive() -> (tempfile::TempDir, EvictingSink, Mac, Mac, String) {
+    let (d, folder) = folder();
+    let old = EvictingSink::new(folder);
+    let a = Mac::new();
+    let b = Mac::new();
+    a.store()
+        .upsert_events(&[ev("a1", NOV, 1), ev("a2", DEC, 2)])
+        .unwrap();
+    b.store().upsert_events(&[ev("b1", NOV, 3)]).unwrap();
+    a.push(&old).unwrap();
+    b.push(&old).unwrap();
+    let key = snapshot_key(&a.id(), "2023-11");
+    old.evict(&key);
+    (d, old, a, b, key)
+}
+
+#[test]
+fn placeholders_are_not_copied_and_never_removed_from_the_old_destination() {
+    let (_d1, old, _a, b, key) = evicted_archive();
+    let (_d2, new) = folder();
+    assert_eq!(
+        not_local_keys(&old, &b.id()).unwrap(),
+        std::slice::from_ref(&key)
+    );
+    // b's own folder doesn't count: it is re-pushed from the database.
+    old.evict(&snapshot_key(&b.id(), "2023-11"));
+    assert_eq!(
+        not_local_keys(&old, &b.id()).unwrap(),
+        std::slice::from_ref(&key)
+    );
+
+    let before = old.list("").unwrap();
+    let r = copy_archive(&old, &new, &b.id()).unwrap();
+    assert_eq!(r.not_local, std::slice::from_ref(&key));
+    // a's December snapshot + machine.json + archive.json.
+    assert_eq!(r.copied, 3);
+    assert!(new.list(&key).unwrap().is_empty());
+    assert_eq!(old.list("").unwrap(), before);
+}
+
+#[test]
+fn pending_copies_are_copied_once_downloaded() {
+    let (_d1, old, _a, b, key) = evicted_archive();
+    let (_d2, new) = folder();
+    let r = copy_archive(&old, &new, &b.id()).unwrap();
+    b.engine
+        .add_pending_copy(&old.describe(), &r.not_local)
+        .unwrap();
+    // Remembering twice doesn't double-count.
+    b.engine
+        .add_pending_copy(&old.describe(), &r.not_local)
+        .unwrap();
+    assert_eq!(
+        b.engine.pending_copies().unwrap(),
+        [PendingCopy {
+            from: old.describe(),
+            keys: vec![key.clone()]
+        }]
+    );
+    let open_old = {
+        let old = old.clone();
+        move |root: &str| -> Box<dyn ArchiveSink> {
+            assert_eq!(root, old.describe());
+            Box::new(old.clone())
+        }
+    };
+
+    // Still a placeholder: nothing copied, still remembered.
+    let p = b.engine.copy_pending(&new, &open_old).unwrap();
+    assert_eq!(p.copied, 0);
+    assert_eq!(p.outstanding_files(), 1);
+    assert_eq!(b.engine.pending_copies().unwrap().len(), 1);
+    // A new Mac restoring from the new destination misses a1 so far.
+    assert_eq!(Mac::new().pull(&new).events_upserted, 1);
+
+    // iCloud downloads it: the next pass copies it and forgets it.
+    old.download(&key);
+    let p = b.engine.copy_pending(&new, &open_old).unwrap();
+    assert_eq!(p.copied, 1);
+    assert!(p.outstanding.is_empty());
+    assert!(b.engine.pending_copies().unwrap().is_empty());
+    assert_eq!(Mac::new().pull(&new).events_upserted, 2);
+    // Nothing left to do.
+    assert_eq!(
+        b.engine.copy_pending(&new, &open_old).unwrap(),
+        PendingCopyReport::default()
+    );
+}
+
+#[test]
+fn pending_copies_survive_an_unreachable_source_and_end_when_moving_back() {
+    let (_d1, old, _a, b, key) = evicted_archive();
+    let (_d2, new) = folder();
+    b.engine
+        .add_pending_copy(&old.describe(), std::slice::from_ref(&key))
+        .unwrap();
+    let gone = |_: &str| -> Box<dyn ArchiveSink> {
+        Box::new(FolderSink::new("/nonexistent-agentbar-test/AgentBar"))
+    };
+    let p = b.engine.copy_pending(&new, &gone).unwrap();
+    assert_eq!(p.outstanding_files(), 1);
+    assert_eq!(b.engine.pending_copies().unwrap().len(), 1);
+    // Back to the old destination itself: the files are there already.
+    let open_old = {
+        let old = old.clone();
+        move |_: &str| -> Box<dyn ArchiveSink> { Box::new(old.clone()) }
+    };
+    let p = b.engine.copy_pending(&old, &open_old).unwrap();
+    assert!(p.outstanding.is_empty() && p.copied == 0);
+    assert!(b.engine.pending_copies().unwrap().is_empty());
+}

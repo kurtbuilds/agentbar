@@ -323,9 +323,18 @@ struct ArchiveSettings: View {
                 Text(error).font(.caption).foregroundStyle(.red)
             }
             if status.filesNotDownloaded > 0 {
-                Label("\(status.filesNotDownloaded) files are still downloading from iCloud.", systemImage: "icloud.and.arrow.down")
+                Label(ArchiveStatus.stillDownloadingText(status.filesNotDownloaded), systemImage: "icloud.and.arrow.down")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+            if status.filesAwaitingCopy > 0 {
+                Label(
+                    ArchiveStatus.stillDownloadingText(status.filesAwaitingCopy)
+                        + " AgentBar copies them here once they arrive; the old archive is left as it is.",
+                    systemImage: "icloud.and.arrow.down"
+                )
+                .font(.caption)
+                .foregroundStyle(.orange)
             }
             HStack {
                 if let activity = model.archiveActivity {
@@ -397,12 +406,22 @@ struct ArchiveSettings: View {
         if model.archive?.destination == .thisMacOnly {
             return "AgentBar backs up this Mac's history to \(destination.title). An archive already there is merged."
         }
-        return "AgentBar copies the existing archive files from \(current) to \(destination.title) first, then backs up there."
+        var message = "AgentBar copies the existing archive files from \(current) to \(destination.title) first, then backs up there."
+        if model.archive?.destination == .iCloudDrive, let waiting = model.archive?.filesNotDownloaded, waiting > 0 {
+            message += "\n\n" + ArchiveStatus.stillDownloadingText(waiting)
+                + " AgentBar waits up to a minute for them. Any that haven't arrived are copied later, and nothing is removed from iCloud Drive."
+        }
+        return message
     }
 
     private func activityText(_ activity: ArchiveActivity) -> String {
         switch activity {
-        case .switching: "Copying archive…"
+        case .switching:
+            if let n = model.archiveDownloadsRemaining, n > 0 {
+                n == 1 ? "Downloading 1 file from iCloud…" : "Downloading \(n) files from iCloud…"
+            } else {
+                "Copying archive…"
+            }
         case .backingUp: "Backing up…"
         case .restoring: "Restoring…"
         }

@@ -416,6 +416,9 @@ pub struct CoreArchiveStatus {
     pub local_events: u64,
     pub import_errors: u64,
     pub machines: Vec<CoreArchiveMachine>,
+    /// Files an earlier destination change could not copy yet because they
+    /// were iCloud placeholders; copied here once downloaded.
+    pub pending_copy: u64,
 }
 
 impl From<archive::ArchiveStatus> for CoreArchiveStatus {
@@ -436,6 +439,7 @@ impl From<archive::ArchiveStatus> for CoreArchiveStatus {
             local_events: s.local_events,
             import_errors: s.import_errors.len() as u64,
             machines: s.machines.into_iter().map(Into::into).collect(),
+            pending_copy: 0,
         }
     }
 }
@@ -495,6 +499,12 @@ pub struct CorePullReport {
     pub not_local_paths: Vec<String>,
     pub errors: Vec<String>,
     pub finished_ms: i64,
+    /// Files left behind by an earlier destination change that were copied
+    /// here before this pull.
+    pub pending_copied: u64,
+    /// Absolute paths (in the old destination) of files still waiting to be
+    /// copied because iCloud has not downloaded them; the app asks for them.
+    pub pending_copy_paths: Vec<String>,
 }
 
 impl CorePullReport {
@@ -515,6 +525,8 @@ impl CorePullReport {
                 .map(|e| format!("{}: {}", e.key, e.message))
                 .collect(),
             finished_ms: r.finished_ms,
+            pending_copied: 0,
+            pending_copy_paths: Vec::new(),
         }
     }
 }
@@ -543,9 +555,12 @@ pub struct CoreSwitchReport {
     pub copied: u64,
     /// Files the new destination already had (kept).
     pub already_there: u64,
-    /// Files of the previous destination that weren't on this Mac (iCloud
-    /// placeholders) and so weren't copied.
+    /// Files of the previous destination(s) that weren't on this Mac (iCloud
+    /// placeholders) and so weren't copied yet. They are remembered and
+    /// copied by a later `archive_pull` once downloaded.
     pub not_local: u64,
+    /// Their absolute paths, for the app to request their download.
+    pub not_local_paths: Vec<String>,
     /// This Mac's history written to the new destination, if any.
     pub push: Option<CorePushReport>,
 }

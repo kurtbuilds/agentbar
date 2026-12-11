@@ -128,9 +128,11 @@ actor ScriptedProvider: UsageProvider {
     func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe {
         try await base.probeArchiveDestination(destination)
     }
-    func setArchiveDestination(_ destination: ArchiveDestination) async throws {
+    func setArchiveDestination(
+        _ destination: ArchiveDestination, progress: @escaping @Sendable (Int) -> Void
+    ) async throws -> ArchiveMoveReport {
         archiveCalls.append("set:\(destination.key)")
-        try await base.setArchiveDestination(destination)
+        return try await base.setArchiveDestination(destination, progress: progress)
     }
     func backUpNow() async throws -> ArchivePushReport {
         archiveCalls.append("push")

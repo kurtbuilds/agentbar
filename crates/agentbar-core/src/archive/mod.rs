@@ -20,7 +20,9 @@ mod copy;
 mod pull;
 mod sink;
 
-pub use copy::{CopyReport, copy_archive};
+pub use copy::{
+    CopyReport, PendingCopy, PendingCopyReport, copy_archive, copy_keys, not_local_keys,
+};
 pub use pull::{PullIssue, PullReport};
 pub use sink::{ArchiveSink, FolderSink, GetOutcome, ObjectMeta};
 
@@ -48,6 +50,9 @@ pub mod keys {
     /// The chosen destination folder (for the app and CLI; not read by the
     /// core).
     pub const DESTINATION: &str = "archive.destination";
+    /// Files a destination change could not copy yet because they were iCloud
+    /// placeholders (JSON list of [`super::PendingCopy`]).
+    pub const PENDING_COPY: &str = "archive.pending_copy";
 }
 
 #[derive(Debug, thiserror::Error)]
