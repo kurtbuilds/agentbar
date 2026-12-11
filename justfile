@@ -35,6 +35,10 @@ install: (build "Release")
     open /Applications/AgentBar.app
     @echo "Installed /Applications/AgentBar.app and $(command -v agentbar)"
 
+# End-to-end check that quitting pushes the archive (real Debug app, synthetic fixtures, scratch dirs only).
+e2e-quit: (build "Debug")
+    scripts/e2e-quit-push.sh
+
 # Run the Rust and app test suites.
 test: gen
     cargo test --workspace
