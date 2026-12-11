@@ -13,7 +13,12 @@ path = "src/main.rs"
 [dependencies]
 agentbar-core.workspace = true
 chrono.workspace = true
+chrono-tz = "0.10"
 clap = { version = "4.6", features = ["derive"] }
+comfy-table = "8.0.1"
+iana-time-zone = "0.1.65"
+owo-colors = "4.4.2"
+supports-color = "3"
 
 [dev-dependencies]
 tempfile = "3.27.0"
