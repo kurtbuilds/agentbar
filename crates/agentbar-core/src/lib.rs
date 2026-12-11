@@ -8,6 +8,7 @@
 //! - `store`, `ingest`, `pricing`, `aggregate`, `gauge` — engine (Stack A).
 
 pub mod aggregate;
+pub mod gauge;
 pub mod ingest;
 pub mod model;
 pub mod parser;
