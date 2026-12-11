@@ -11,13 +11,13 @@ enum GaugeText {
 
     /// The part after the "·", also used by the Today card.
     static func baselineDescription(_ gauge: GaugeState) -> String {
-        let percent = Int((gauge.fill * 100).rounded())
+        let percent = Fmt.percent(gauge.fill)
         switch gauge.mode {
         case .weekday4w:
             let weekday = gauge.day.formatted(.dateTime.weekday(.wide))
-            return "\(percent)% of avg \(weekday) (4-wk)"
+            return "\(percent) of avg \(weekday) (4-wk)"
         case .trailing7d:
-            return "\(percent)% of 7-day avg"
+            return "\(percent) of 7-day avg"
         case .timeOfDay:
             return "first day — no history yet"
         }
@@ -26,6 +26,13 @@ enum GaugeText {
 
 /// Number formatting shared by the whole app.
 enum Fmt {
+    /// A fraction as a whole percentage ("83%"). Never traps: non-finite input shows as "0%"
+    /// (formatting a Double avoids `Int(...)` conversions, which crash on NaN or infinity).
+    static func percent(_ fraction: Double) -> String {
+        let f = fraction.isFinite ? fraction : 0
+        return f.formatted(.percent.precision(.fractionLength(0)))
+    }
+
     static func usd(_ v: Double) -> String {
         if abs(v) >= 1000 {
             return v.formatted(.currency(code: "USD").precision(.fractionLength(0)))

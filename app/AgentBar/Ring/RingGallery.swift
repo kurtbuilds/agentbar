@@ -8,13 +8,13 @@ struct RingView: View {
 
     var body: some View {
         Image(nsImage: RingRenderer.image(fill: fill, diameter: diameter, padding: 0, style: style))
-            .accessibilityLabel("\(Int((fill * 100).rounded())) percent of baseline")
+            .accessibilityLabel("\(Fmt.percent(fill)) of baseline")
     }
 }
 
 /// Debug gallery of ring states. Open it with the launch argument `-AgentBarRingGallery YES`.
 struct RingGallery: View {
-    static let fills: [Double] = [0, 0.37, 1.0, 1.6, 2.4]
+    static let fills: [Double] = [0, 0.37, 1.0, 1.6, 2.4, 12.25]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -33,7 +33,7 @@ struct RingGallery: View {
                 ForEach(Self.fills, id: \.self) { fill in
                     VStack(spacing: 6) {
                         RingView(fill: fill, diameter: diameter)
-                        Text("\(Int(fill * 100))%")
+                        Text(Fmt.percent(fill))
                             .font(.caption)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
