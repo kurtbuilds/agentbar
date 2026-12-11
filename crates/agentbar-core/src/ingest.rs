@@ -336,7 +336,7 @@ pub fn resolve_project(cwd: &str, home: &Path) -> String {
 }
 
 /// Advisory, cross-process exclusive lock; released on drop.
-struct IngestLock {
+pub(crate) struct IngestLock {
     _file: Option<File>,
 }
 
@@ -461,7 +461,8 @@ impl Engine {
         &self.env
     }
 
-    fn lock(&self, wait: bool) -> Result<IngestLock, IngestError> {
+    /// Take the writer lock (see the module docs).
+    pub(crate) fn lock(&self, wait: bool) -> Result<IngestLock, IngestError> {
         IngestLock::acquire(self.store.path(), wait)
     }
 

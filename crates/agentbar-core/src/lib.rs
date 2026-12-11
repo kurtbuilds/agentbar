@@ -8,6 +8,7 @@
 //! - `store`, `ingest`, `pricing`, `aggregate`, `gauge` — engine (Stack A).
 
 pub mod aggregate;
+pub mod archive;
 pub mod gauge;
 pub mod ingest;
 pub mod model;
@@ -18,6 +19,10 @@ pub mod sources;
 pub mod store;
 pub mod time;
 
+pub use archive::{
+    ArchiveError, ArchiveSink, ArchiveStatus, FolderSink, GetOutcome, MachineInfo, ObjectMeta,
+    PushReport,
+};
 pub use ingest::{
     DetectedSource, Engine, IngestError, IngestIssue, IngestIssueKind, IngestReport,
     SourceIngestReport,

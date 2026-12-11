@@ -1,0 +1,349 @@
+use super::*;
+use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
+use crate::store::{EventRecord, Origin};
+use rusqlite::Connection;
+
+/// 2023-11-14T22:13:20Z.
+const NOV: i64 = 1_700_000_000_000;
+/// 2023-12-15.
+const DEC: i64 = NOV + 31 * 86_400_000;
+
+const PRICED: &str = r#"{"anthropic": {"models": {"m": {"cost": {"input": 1, "output": 1}}}}}"#;
+
+struct Mac {
+    _dir: tempfile::TempDir,
+    engine: Engine,
+}
+
+impl Mac {
+    fn new() -> Mac {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("agentbar.sqlite")).unwrap();
+        let engine = Engine::new(store, vec![], Env::default()).unwrap();
+        Mac { _dir: dir, engine }
+    }
+
+    fn store(&self) -> &Store {
+        self.engine.store()
+    }
+
+    fn id(&self) -> String {
+        self.store().machine_id().to_string()
+    }
+
+    fn push(&self, sink: &dyn ArchiveSink) -> Result<PushReport> {
+        self.engine.archive_push(sink, &info())
+    }
+}
+
+fn info() -> MachineInfo {
+    MachineInfo {
+        name: "Test Mac".into(),
+        hardware_model: "Mac0,0".into(),
+        app_version: "0.0.0-test".into(),
+    }
+}
+
+fn ev(key: &str, ts: i64, input: u64) -> EventRecord {
+    EventRecord {
+        event: UsageEvent {
+            source: SourceKind::Claude,
+            dedup_key: key.into(),
+            ts_ms: ts,
+            model: "claude-sonnet-4-5".into(),
+            session_id: Some("s".into()),
+            cwd: Some("/synthetic/project".into()),
+            tokens: TokenBreakdown {
+                input,
+                ..Default::default()
+            },
+        },
+        project: Some("/synthetic/project".into()),
+        parser_version: 1,
+    }
+}
+
+fn foreign(machine: &str) -> Origin {
+    Origin {
+        machine: Some(machine.into()),
+        file: None,
+    }
+}
+
+fn folder() -> (tempfile::TempDir, FolderSink) {
+    let dir = tempfile::tempdir().unwrap();
+    let sink = FolderSink::new(dir.path().join("AgentBar"));
+    (dir, sink)
+}
+
+/// `(dedup_key, input)` rows and the meta of a snapshot file.
+type Snapshot = (Vec<(String, i64)>, Vec<(String, String)>);
+
+fn read_snapshot(path: &Path) -> Snapshot {
+    let c = Connection::open(path).unwrap();
+    let rows = c
+        .prepare("SELECT dedup_key, input FROM usage_event ORDER BY dedup_key")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let meta = c
+        .prepare("SELECT key, value FROM snapshot_meta ORDER BY key")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    (rows, meta)
+}
+
+fn snapshot_keys(sink: &FolderSink, mac: &Mac) -> Vec<(String, i64)> {
+    let path = sink.root().join(snapshot_key(&mac.id(), "2023-11"));
+    read_snapshot(&path).0
+}
+
+#[test]
+fn snapshot_keys_roundtrip() {
+    let k = snapshot_key("abc", "2026-11");
+    assert_eq!(k, "machines/abc/events-2026-11.sqlite");
+    assert_eq!(parse_snapshot_key(&k), Some(("abc", "2026-11")));
+    for bad in [
+        "machines/abc/machine.json",
+        "machines//events-2026-11.sqlite",
+        "machines/abc/events-2026-1.sqlite",
+        "machines/abc/events-2026_11.sqlite",
+        "other/abc/events-2026-11.sqlite",
+    ] {
+        assert_eq!(parse_snapshot_key(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn owned_rows_mark_their_month_dirty() {
+    let mac = Mac::new();
+    let s = mac.store();
+    assert!(s.dirty_months().unwrap().is_empty());
+    // Rows owned by another machine are not ours to back up.
+    s.upsert_events_from(&[ev("theirs", NOV, 1)], &foreign("zzz"))
+        .unwrap();
+    assert!(s.dirty_months().unwrap().is_empty());
+    s.upsert_events(&[ev("a", NOV, 1), ev("b", DEC, 1)])
+        .unwrap();
+    assert_eq!(s.dirty_months().unwrap(), ["2023-11", "2023-12"]);
+    s.clear_dirty_month("2023-11").unwrap();
+    s.clear_dirty_month("2023-12").unwrap();
+    // Repricing changes only cost columns.
+    let repriced = mac
+        .engine
+        .set_pricing(crate::Pricing::from_models_dev_json(PRICED).unwrap())
+        .unwrap();
+    assert_eq!(repriced, 3);
+    assert!(s.dirty_months().unwrap().is_empty());
+    // A change to an owned row, and handing it to a smaller id.
+    s.upsert_events(&[ev("a", NOV, 5)]).unwrap();
+    assert_eq!(s.dirty_months().unwrap(), ["2023-11"]);
+    s.clear_dirty_month("2023-11").unwrap();
+    s.upsert_events_from(&[ev("b", DEC, 1)], &foreign(""))
+        .unwrap();
+    assert_eq!(s.dirty_months().unwrap(), ["2023-12"]);
+    s.clear_dirty_month("2023-12").unwrap();
+    // Deleting stored data drops our rows from the snapshots.
+    mac.engine.delete_source_data(SourceKind::Claude).unwrap();
+    assert_eq!(s.dirty_months().unwrap(), ["2023-11"]);
+}
+
+#[test]
+fn push_exports_only_owned_rows_of_dirty_months() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    let s = mac.store();
+    s.upsert_events(&[ev("a", NOV, 1), ev("b", NOV + 1, 2), ev("c", DEC, 3)])
+        .unwrap();
+    s.upsert_events_from(&[ev("theirs", NOV, 9)], &foreign("zzz"))
+        .unwrap();
+    let r = mac.push(&sink).unwrap();
+    assert_eq!(r.months_written, ["2023-11", "2023-12"]);
+    assert_eq!(r.rows_exported, 3);
+    assert!(s.dirty_months().unwrap().is_empty());
+    let id = mac.id();
+    let (rows, meta) = read_snapshot(&sink.root().join(snapshot_key(&id, "2023-11")));
+    assert_eq!(rows, [("a".to_string(), 1), ("b".to_string(), 2)]);
+    let meta: std::collections::HashMap<_, _> = meta.into_iter().collect();
+    assert_eq!(meta["format"], "1");
+    assert_eq!(meta["machine_id"], id);
+    assert_eq!(meta["month"], "2023-11");
+    assert_eq!(meta["rows"], "2");
+    // Snapshots are self-contained rollback-journal files.
+    let mode: String = Connection::open(sink.root().join(snapshot_key(&id, "2023-12")))
+        .unwrap()
+        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+    let archive_json = std::fs::read_to_string(sink.root().join(ARCHIVE_JSON)).unwrap();
+    assert!(archive_json.contains("\"format\": 1"));
+    assert!(s.setting(keys::LAST_PUSH_MS).unwrap().is_some());
+
+    // Nothing dirty: nothing rewritten, but machine.json is refreshed.
+    let r = mac.push(&sink).unwrap();
+    assert!(r.months_written.is_empty());
+    s.upsert_events(&[ev("b", NOV + 1, 7)]).unwrap();
+    let r = mac.push(&sink).unwrap();
+    assert_eq!(r.months_written, ["2023-11"]);
+    assert_eq!(
+        snapshot_keys(&sink, &mac),
+        [("a".to_string(), 1), ("b".to_string(), 7)]
+    );
+}
+
+#[test]
+fn handed_off_rows_leave_the_snapshot() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    let s = mac.store();
+    s.upsert_events(&[ev("a", NOV, 1), ev("b", NOV, 1)])
+        .unwrap();
+    s.upsert_events(&[ev("only-dec", DEC, 1)]).unwrap();
+    mac.push(&sink).unwrap();
+    // "" sorts before any UUID: another machine now owns every row.
+    s.upsert_events_from(&[ev("a", NOV, 1), ev("b", NOV, 1)], &foreign(""))
+        .unwrap();
+    let r = mac.push(&sink).unwrap();
+    assert_eq!(r.months_written, ["2023-11"]);
+    assert_eq!(r.rows_exported, 0);
+    assert!(snapshot_keys(&sink, &mac).is_empty());
+    // A month that never had a snapshot gets no empty file.
+    let mac2 = Mac::new();
+    mac2.store()
+        .upsert_events_from(&[ev("x", NOV, 1)], &foreign(""))
+        .unwrap();
+    mac2.store().upsert_events(&[ev("x", NOV, 1)]).unwrap();
+    assert_eq!(mac2.store().dirty_months().unwrap(), Vec::<String>::new());
+}
+
+#[test]
+fn machine_json_records_first_and_last_push() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    mac.store().upsert_events(&[ev("a", NOV, 1)]).unwrap();
+    mac.push(&sink).unwrap();
+    let st = mac.engine.archive_status(&sink).unwrap();
+    assert!(st.available);
+    assert_eq!(st.machines.len(), 1);
+    let m = &st.machines[0];
+    assert!(m.is_self);
+    assert_eq!(m.machine_id, mac.id());
+    assert_eq!(m.months, ["2023-11"]);
+    let manifest = m.manifest.clone().unwrap();
+    assert_eq!(manifest.name, "Test Mac");
+    assert_eq!(manifest.hardware_model, "Mac0,0");
+    assert_eq!(manifest.app_version, "0.0.0-test");
+    let first = manifest.first_push_ms.unwrap();
+    assert_eq!(manifest.last_push_ms, Some(first));
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    mac.push(&sink).unwrap();
+    let st = mac.engine.archive_status(&sink).unwrap();
+    let manifest = st.machines[0].manifest.clone().unwrap();
+    assert_eq!(manifest.first_push_ms, Some(first));
+    assert!(manifest.last_push_ms.unwrap() > first);
+    assert!(st.last_push_ms >= manifest.last_push_ms);
+    assert!(st.dirty_months.is_empty());
+    assert_eq!(st.last_error, None);
+}
+
+#[test]
+fn unavailable_destination_is_reported_and_retried() {
+    let mac = Mac::new();
+    mac.store().upsert_events(&[ev("a", NOV, 1)]).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let off = FolderSink::new(dir.path().join("iCloud-off/AgentBar"));
+    let err = mac.push(&off).unwrap_err();
+    assert!(matches!(err, ArchiveError::Unavailable(_)), "{err}");
+    let st = mac.engine.archive_status(&off).unwrap();
+    assert!(!st.available && st.machines.is_empty());
+    assert!(st.last_error.unwrap().contains("unavailable"));
+    assert!(st.last_error_ms.is_some());
+    assert_eq!(st.last_push_ms, None);
+    assert_eq!(st.dirty_months, ["2023-11"]);
+    // The destination comes back: the month is pushed and the error cleared.
+    std::fs::create_dir(dir.path().join("iCloud-off")).unwrap();
+    mac.push(&off).unwrap();
+    let st = mac.engine.archive_status(&off).unwrap();
+    assert_eq!(st.last_error, None);
+    assert!(st.dirty_months.is_empty());
+}
+
+/// A sink whose uploads of snapshots fail.
+struct FailingSink(FolderSink);
+
+impl ArchiveSink for FailingSink {
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+    fn available(&self) -> bool {
+        true
+    }
+    fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>> {
+        self.0.list(prefix)
+    }
+    fn get(&self, key: &str, dest: &Path) -> Result<GetOutcome> {
+        self.0.get(key, dest)
+    }
+    fn put_atomic(&self, key: &str, src: &Path) -> Result<()> {
+        if key.ends_with(".sqlite") {
+            return Err(ArchiveError::Io {
+                path: key.into(),
+                source: std::io::Error::other("disk full"),
+            });
+        }
+        self.0.put_atomic(key, src)
+    }
+}
+
+#[test]
+fn failed_upload_keeps_the_month_dirty() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    mac.store().upsert_events(&[ev("a", NOV, 1)]).unwrap();
+    let err = mac.push(&FailingSink(sink.clone())).unwrap_err();
+    assert!(err.to_string().contains("disk full"));
+    assert_eq!(mac.store().dirty_months().unwrap(), ["2023-11"]);
+    mac.push(&sink).unwrap();
+    assert_eq!(snapshot_keys(&sink, &mac), [("a".to_string(), 1)]);
+}
+
+#[test]
+fn newer_archive_format_is_refused() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    std::fs::create_dir_all(sink.root()).unwrap();
+    std::fs::write(sink.root().join(ARCHIVE_JSON), r#"{"format": 2}"#).unwrap();
+    mac.store().upsert_events(&[ev("a", NOV, 1)]).unwrap();
+    let err = mac.push(&sink).unwrap_err();
+    assert!(matches!(
+        err,
+        ArchiveError::FormatTooNew {
+            found: 2,
+            supported: 1
+        }
+    ));
+    assert_eq!(mac.store().dirty_months().unwrap(), ["2023-11"]);
+}
+
+#[test]
+fn push_waits_for_a_running_ingest() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    mac.store().upsert_events(&[ev("a", NOV, 1)]).unwrap();
+    let held = mac.engine.lock(true).unwrap();
+    let path = mac.store().path().unwrap().to_path_buf();
+    let sink2 = sink.clone();
+    let t = std::thread::spawn(move || {
+        let other = Engine::new(Store::open(&path).unwrap(), vec![], Env::default()).unwrap();
+        other.archive_push(&sink2, &info()).unwrap()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(!t.is_finished(), "push must wait for the ingest lock");
+    drop(held);
+    assert_eq!(t.join().unwrap().months_written, ["2023-11"]);
+}
