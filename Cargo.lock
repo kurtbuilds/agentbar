@@ -13,6 +13,8 @@ dependencies = [
  "comfy-table",
  "iana-time-zone",
  "owo-colors",
+ "serde",
+ "serde_json",
  "supports-color",
  "tempfile",
 ]
