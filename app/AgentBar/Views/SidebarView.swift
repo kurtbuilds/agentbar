@@ -32,3 +32,9 @@ struct SidebarView: View {
         .tag(item)
     }
 }
+
+#Preview("Sidebar") {
+    SidebarView()
+        .environment(AppModel.preview(.newsource))
+        .frame(width: 220, height: 500)
+}

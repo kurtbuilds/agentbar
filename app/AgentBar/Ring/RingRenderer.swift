@@ -68,22 +68,33 @@ enum RingRenderer {
 
         guard fill > 0.0005 else { return }
 
-        var lap = 0
-        var remaining = fill
-        while remaining > 0.0005 && lap < 10 {
-            let span = min(remaining, 1)
-            let startColor = lap == 0 ? style.start : style.start.shaded(style.lapShade)
-            let endColor = style.end
-            // Each extra lap is drawn over the previous one, starting darker and brightening
-            // to the same end color, with its end cap casting a shadow forward.
-            let deviceScale = ctx.userSpaceToDeviceSpaceTransform.a
-            if lap > 0 {
-                drawEndCapShadow(ctx, center: center, radius: radius, lineWidth: lw, at: span, deviceScale: deviceScale)
-            }
-            drawArc(ctx, center: center, radius: radius, lineWidth: lw, span: span, from: startColor, to: endColor)
-            remaining -= span
-            lap += 1
+        let laps = lapGeometry(fill)
+        let deviceScale = ctx.userSpaceToDeviceSpaceTransform.a
+        // Each extra lap is drawn over the previous one, starting darker and brightening to the
+        // same end color, with its end cap casting a shadow forward. Only the top two laps are
+        // visible, so only they are drawn: a full lap beneath, then the final (partial) lap.
+        if laps.completed >= 1 {
+            let start = laps.completed == 1 ? style.start : style.start.shaded(style.lapShade)
+            drawArc(ctx, center: center, radius: radius, lineWidth: lw, span: 1, from: start, to: style.end)
+            drawEndCapShadow(ctx, center: center, radius: radius, lineWidth: lw, at: laps.final, deviceScale: deviceScale)
         }
+        let finalStart = laps.completed == 0 ? style.start : style.start.shaded(style.lapShade)
+        drawArc(ctx, center: center, radius: radius, lineWidth: lw, span: laps.final, from: finalStart, to: style.end)
+    }
+
+    /// Splits a fill into fully completed laps beneath the top one and the top lap's span
+    /// (0, 1]. 2.4 → (2, 0.4); 2.0 → (1, 1.0); 0.3 → (0, 0.3). Any number of laps draws as the
+    /// final lap's position, so 12.25 shows a quarter lap over a full one, not a full ring.
+    static func lapGeometry(_ fill: Double) -> (completed: Int, final: Double) {
+        let f = min(fill.isFinite ? max(fill, 0) : 0, GaugeState.maxFill)
+        guard f > 0 else { return (0, 0) }
+        var whole = f.rounded(.down)
+        var final = f - whole
+        if final < 0.0005 {
+            whole -= 1
+            final = 1
+        }
+        return (Int(whole), final)
     }
 
     /// Angle (radians, CG's counter-clockwise convention) of a progress value, starting at 12 o'clock

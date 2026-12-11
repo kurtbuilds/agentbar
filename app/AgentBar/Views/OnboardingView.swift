@@ -12,6 +12,7 @@ struct OnboardingView: View {
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 14) {
                 RingView(fill: 0.72, diameter: 40)
+                    .accessibilityHidden(true)  // decorative
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Welcome to AgentBar")
                         .font(.title2.weight(.semibold))
@@ -63,7 +64,7 @@ struct OnboardingView: View {
         .frame(width: 520)
         .interactiveDismissDisabled()
         .task {
-            detected = (try? await model.provider.detectedSources()) ?? []
+            detected = await model.detectSources()
             choices = Dictionary(uniqueKeysWithValues: detected.map { ($0.source, $0.detected) })
             loading = false
         }
@@ -90,4 +91,9 @@ struct OnboardingView: View {
         .padding(12)
         .opacity(status.detected ? 1 : 0.6)
     }
+}
+
+#Preview("Onboarding") {
+    OnboardingView()
+        .environment(AppModel.preview(.firstrun))
 }

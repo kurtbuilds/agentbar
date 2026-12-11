@@ -1,4 +1,3 @@
-import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
@@ -11,7 +10,11 @@ struct SettingsView: View {
             Tab("Sources", systemImage: "externaldrive.connected.to.line.below", value: "sources") { SourcesSettings() }
         }
         .frame(width: 560)
-        .task { await model.reload() }
+        .task {
+            model.loginItem.refresh()
+            await model.loadSettings()
+            await model.reloadSourcesAndBadges()
+        }
     }
 }
 
@@ -19,8 +22,6 @@ struct SettingsView: View {
 
 private struct GeneralSettings: View {
     @Environment(AppModel.self) private var model
-    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
-    @State private var loginError: String?
 
     var body: some View {
         Form {
@@ -40,10 +41,23 @@ private struct GeneralSettings: View {
             }
 
             Section {
-                Toggle("Launch at login", isOn: $launchAtLogin)
-                    .onChange(of: launchAtLogin) { _, on in setLaunchAtLogin(on) }
-                if let loginError {
-                    Text(loginError).font(.caption).foregroundStyle(.red)
+                let loginItem = model.loginItem
+                Toggle("Launch at login", isOn: Binding(
+                    get: { loginItem.isOn },
+                    set: { loginItem.setEnabled($0) }
+                ))
+                if loginItem.requiresApproval {
+                    HStack(alignment: .firstTextBaseline) {
+                        Label("Allow AgentBar in Login Items to finish turning this on.", systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button("Open Login Items…") { loginItem.openSystemSettings() }
+                            .controlSize(.small)
+                    }
+                }
+                if let error = loginItem.lastError {
+                    Text(error).font(.caption).foregroundStyle(.red)
                 }
             }
 
@@ -78,17 +92,6 @@ private struct GeneralSettings: View {
     static func hourLabel(_ hour: Int) -> String {
         let date = Calendar.current.date(from: DateComponents(hour: hour)) ?? .now
         return date.formatted(date: .omitted, time: .shortened)
-    }
-
-    private func setLaunchAtLogin(_ on: Bool) {
-        do {
-            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-            loginError = nil
-        } catch {
-            loginError = error.localizedDescription
-            launchAtLogin = SMAppService.mainApp.status == .enabled
-        }
-        Task { await model.updateSettings { $0.launchAtLogin = launchAtLogin } }
     }
 }
 
@@ -205,6 +208,11 @@ struct SourceDetails: View {
         }
         return parts.joined(separator: " · ")
     }
+}
+
+#Preview("Settings") {
+    SettingsView()
+        .environment(AppModel.preview(.newsource))
 }
 
 struct SourceIcon: View {

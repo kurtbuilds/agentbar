@@ -3,40 +3,91 @@ import Foundation
 /// The app's only view of usage data. `MockUsageProvider` implements it today; the integration
 /// phase adds a `RustUsageProvider` that adapts the UniFFI `AgentBarCore` object (SPEC §7).
 ///
-/// All methods are async so the real implementation can run its synchronous Rust calls off the
-/// main actor. Days are local-midnight `Date`s of logical days (see `UsageModels.swift`).
+/// Days are local-midnight `Date`s of logical days (see `UsageModels.swift`).
+///
+/// ## Threading contract
+///
+/// - **Conformers must never block the caller.** Every requirement is `@concurrent`, so it runs
+///   on the global executor rather than on the caller's actor, even under
+///   `NonisolatedNonsendingByDefault`. A call from `@MainActor` code therefore never runs core
+///   work on the main thread.
+/// - A conformer wrapping a *synchronous* core (the UniFFI object makes blocking 10–250 ms calls,
+///   longer during ingest) must not run that work on the cooperative pool either: blocking a
+///   pool thread starves every other task. Hop to a dedicated thread with `BlockingCoreExecutor`
+///   (a serial `DispatchQueue` behind a checked continuation), e.g.
+///
+///   ```swift
+///   final class RustUsageProvider: UsageProvider {
+///       private let core: AgentBarCore
+///       private let executor = BlockingCoreExecutor(label: "com.kurtbuilds.AgentBar.core")
+///
+///       @concurrent func summary(_ query: UsageQuery) async throws -> UsageSummary {
+///           try await executor.run { [core] in UsageSummary(core.summary(filter: Filter(query))) }
+///       }
+///   }
+///   ```
+/// - Conformers should honor cancellation (throw `CancellationError`) at their suspension
+///   points. The app cancels superseded loads and discards their results either way.
 protocol UsageProvider: Sendable {
     // MARK: Queries (mirror the core's query functions)
 
-    /// The menu bar ring for "now", computed in `unit`.
-    func gauge(unit: DisplayUnit) async throws -> GaugeState
-    func summary(_ query: UsageQuery) async throws -> UsageSummary
+    /// The ring for "now", computed in `unit`, for one source or (`source == nil`) Overall.
+    /// The core's `gauge()` takes the same `Filter` as the other queries.
+    @concurrent func gauge(unit: DisplayUnit, source: SourceID?) async throws -> GaugeState
+    @concurrent func summary(_ query: UsageQuery) async throws -> UsageSummary
     /// One point per logical day in the range (days without usage may be omitted).
-    func daily(_ query: UsageQuery) async throws -> [UsageDay]
+    @concurrent func daily(_ query: UsageQuery) async throws -> [UsageDay]
     /// One point per ISO week, with a per-source split.
-    func weekly(_ query: UsageQuery) async throws -> [UsageWeek]
+    @concurrent func weekly(_ query: UsageQuery) async throws -> [UsageWeek]
     /// Seven points, Monday first, averaged over active days.
-    func weekdayAverages(_ query: UsageQuery) async throws -> [WeekdayAverage]
+    @concurrent func weekdayAverages(_ query: UsageQuery) async throws -> [WeekdayAverage]
     /// One cell per day in the range; levels are computed for `unit`.
-    func heatmap(_ query: UsageQuery, unit: DisplayUnit) async throws -> [HeatmapCell]
-    func projects(_ query: UsageQuery) async throws -> [ProjectUsage]
+    @concurrent func heatmap(_ query: UsageQuery, unit: DisplayUnit) async throws -> [HeatmapCell]
+    @concurrent func projects(_ query: UsageQuery) async throws -> [ProjectUsage]
 
     // MARK: Sources (SPEC §9.5)
 
     /// Sources as currently stored (enabled flags, names, archive counts).
-    func sources() async throws -> [SourceStatus]
+    @concurrent func sources() async throws -> [SourceStatus]
     /// Rescans the filesystem for source roots (paths, file counts, date ranges) without ingesting.
-    func detectedSources() async throws -> [SourceStatus]
-    func setSourceEnabled(_ source: SourceID, enabled: Bool) async throws
-    func renameSource(_ source: SourceID, to name: String) async throws
+    @concurrent func detectedSources() async throws -> [SourceStatus]
+    @concurrent func setSourceEnabled(_ source: SourceID, enabled: Bool) async throws
+    @concurrent func renameSource(_ source: SourceID, to name: String) async throws
     /// Removes a source's archived events. Irreversible for logs that no longer exist.
-    func deleteSourceData(_ source: SourceID) async throws
+    @concurrent func deleteSourceData(_ source: SourceID) async throws
 
     // MARK: Ingest and settings
 
     /// Incremental ingest of all enabled sources.
     @discardableResult
-    func refresh() async throws -> RefreshReport
-    func settings() async throws -> AppSettings
-    func updateSettings(_ settings: AppSettings) async throws
+    @concurrent func refresh() async throws -> RefreshReport
+    /// Settings persisted by the core (including whether onboarding finished).
+    @concurrent func settings() async throws -> AppSettings
+    @concurrent func updateSettings(_ settings: AppSettings) async throws
+}
+
+/// Runs blocking work (synchronous Rust/UniFFI calls) on one dedicated serial queue and suspends
+/// the calling task until it finishes, so neither the main thread nor the cooperative pool blocks.
+///
+/// Serial on purpose: the core serializes on a connection mutex anyway, and a single queue keeps
+/// requests in submission order. A long ingest therefore delays queries queued behind it; if
+/// that matters, give ingest its own executor (the core is `Send + Sync`).
+///
+/// Cancellation is checked before the work starts. Work already running on the queue can't be
+/// interrupted; its result is simply discarded by callers that were cancelled meanwhile.
+final class BlockingCoreExecutor: Sendable {
+    private let queue: DispatchQueue
+
+    init(label: String, qos: DispatchQoS = .userInitiated) {
+        queue = DispatchQueue(label: label, qos: qos)
+    }
+
+    func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        return try await withCheckedThrowingContinuation { continuation in
+            queue.async {
+                continuation.resume(with: Result { try work() })
+            }
+        }
+    }
 }

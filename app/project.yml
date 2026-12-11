@@ -18,6 +18,9 @@ targets:
     platform: macOS
     sources:
       - path: AgentBar
+    scheme:
+      testTargets:
+        - AgentBarTests
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kurtbuilds.AgentBar
@@ -35,3 +38,17 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         DEVELOPMENT_TEAM: ""
         ENABLE_PREVIEWS: YES
+  AgentBarTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: AgentBarTests
+    dependencies:
+      - target: AgentBar
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kurtbuilds.AgentBarTests
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "-"
+        DEVELOPMENT_TEAM: ""

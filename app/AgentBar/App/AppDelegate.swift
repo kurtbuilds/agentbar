@@ -10,6 +10,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     static func main() {
         let app = NSApplication.shared
+        // As a unit-test host, run a bare app: no status item, timers or login item.
+        if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            app.run()
+            return
+        }
         let delegate = AppDelegate()
         shared = delegate
         app.delegate = delegate
@@ -24,8 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var minuteTimer: Timer?
 
     override init() {
-        let scenario = MockScenario.fromEnvironment()
-        model = AppModel(provider: MockUsageProvider(scenario: scenario), mockScenario: scenario)
+        model = AppModel(provider: MockUsageProvider(scenario: .fromEnvironment()))
         super.init()
     }
 
@@ -41,27 +45,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setUpStatusItem()
         observeGauge()
         model.openSettings = { [weak self] in self?.showSettings(nil) }
-        Task { await model.reload() }
-        // Redraw once a minute: time-of-day mode advances and the logical day rolls over.
+        model.loginItem.registerOnFirstLaunch()
+
+        // Redraw once a minute: time-of-day mode advances, and a new logical day reloads everything.
         minuteTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.model.reloadGauge() }
+            Task { @MainActor in await self?.model.minuteTick() }
         }
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(appDidBecomeActive(_:)), name: NSApplication.didBecomeActiveNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(systemDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
 
-        if model.showOnboarding  // first launch: show the source opt-in sheet
-            || ProcessInfo.processInfo.environment["AGENTBAR_OPEN_WINDOW"] == "1"
-            || UserDefaults.standard.bool(forKey: "AgentBarOpenWindow")
-        {
+        let defaults = UserDefaults.standard
+        if ProcessInfo.processInfo.environment["AGENTBAR_OPEN_WINDOW"] == "1" || defaults.bool(forKey: "AgentBarOpenWindow") {
             showMainWindow(nil)
         }
-        if UserDefaults.standard.bool(forKey: "AgentBarOpenSettings") {
+        if defaults.bool(forKey: "AgentBarOpenSettings") {
             showSettings(nil)
         }
-        if UserDefaults.standard.bool(forKey: "AgentBarRingGallery") {
+        if defaults.bool(forKey: "AgentBarRingGallery") {
             showRingGallery()
         }
+        #if DEBUG
+        DebugSnapshot.scheduleIfRequested { [weak self] in
+            guard let self else { return [] }
+            return [mainWindow, mainWindow?.attachedSheet, settingsWindow, galleryWindow]
+                .compactMap { $0 }.filter(\.isVisible)
+        }
+        #endif
+
+        Task {
+            // Show stored data first, then ingest. On first launch nothing is ingested until the
+            // user picks sources in the onboarding sheet.
+            await model.start(ingest: false)
+            if model.showOnboarding {
+                showMainWindow(nil)
+            } else {
+                await model.refresh()
+            }
+        }
+    }
+
+    @objc private func appDidBecomeActive(_ note: Notification) {
+        // The user may have changed Login Items in System Settings.
+        model.loginItem.refresh()
+    }
+
+    @objc private func systemDidWake(_ note: Notification) {
+        Task { await model.refresh() }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -78,7 +112,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(statusItemClicked(_:))
-        button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        // Act on mouse-down like system status items: the menu opens as the button is pressed.
+        button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         button.toolTip = "AgentBar"
     }
 
@@ -101,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
         let event = NSApp.currentEvent
-        let isRightClick = event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true
+        let isRightClick = event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true
         if isRightClick {
             let menu = statusMenu()
             menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
@@ -128,6 +163,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc func showMainWindow(_ sender: Any?) {
         let window = mainWindow ?? makeMainWindow()
         mainWindow = window
+        model.dashboard.isActive = true
         present(window)
     }
 
@@ -198,12 +234,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let closing = note.object as? NSWindow else { return }
         let ours = [mainWindow, settingsWindow, galleryWindow].compactMap { $0 }
         guard ours.contains(closing) else { return }
-        let stillOpen = ours.contains { $0 !== closing && $0.isVisible }
-        if !stillOpen {
-            // Defer so AppKit finishes closing before the Dock icon goes away.
-            DispatchQueue.main.async {
-                NSApp.setActivationPolicy(.accessory)
-            }
+        if closing === mainWindow { model.dashboard.isActive = false }
+        guard !hasOpenWindow(excluding: closing) else { return }
+        // Defer so AppKit finishes closing before the Dock icon goes away, and check again then:
+        // another window may have opened (or been restored) in the meantime.
+        DispatchQueue.main.async { [weak self] in
+            // By now the closed window reports itself as not visible, so check all of them
+            // (the same window may even have been reopened).
+            guard let self, !self.hasOpenWindow(excluding: nil) else { return }
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
+
+    /// Whether any of our windows other than `excluded` is open. A minimized window counts:
+    /// it lives in the Dock, so the Dock icon must stay.
+    private func hasOpenWindow(excluding excluded: NSWindow?) -> Bool {
+        [mainWindow, settingsWindow, galleryWindow].compactMap { $0 }.contains {
+            $0 !== excluded && ($0.isVisible || $0.isMiniaturized)
         }
     }
 }

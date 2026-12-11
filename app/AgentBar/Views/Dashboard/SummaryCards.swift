@@ -1,29 +1,38 @@
 import SwiftUI
 
+#Preview("Summary cards") {
+    SnapshotPreview { SummaryCards(snapshot: $0) }
+        .frame(width: 800)
+}
+
+#Preview("Summary cards – Antigravity") {
+    SnapshotPreview(selection: .source(.antigravity)) { SummaryCards(snapshot: $0) }
+        .frame(width: 800)
+}
+
 /// Today / This week / This month / All time.
 struct SummaryCards: View {
-    @Environment(AppModel.self) private var model
-    let summary: UsageSummary
-    let baseline: TodayBaseline?
+    let snapshot: DashboardSnapshot
 
     var body: some View {
+        let summary = snapshot.summary
+        let gauge = snapshot.gauge
+        let unit = snapshot.unit
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(minimum: 130), spacing: 12), count: 4), spacing: 12) {
-            SummaryCard(title: "Today", amount: summary.today, unit: model.unit) {
-                if let baseline {
-                    HStack(spacing: 6) {
-                        RingView(fill: baseline.fill, diameter: 18)
-                        Text(baseline.description)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
-                    .help(baseline.baseline.map { "Baseline: " + Fmt.value($0, model.unit) } ?? "No baseline yet")
+            SummaryCard(title: "Today", amount: summary.today, unit: unit) {
+                HStack(spacing: 6) {
+                    RingView(fill: gauge.fill, diameter: 18)
+                    Text(GaugeText.baselineDescription(gauge))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
+                .help(gauge.baseline.map { "Baseline: " + Fmt.value($0, unit) } ?? "No baseline yet")
             }
-            SummaryCard(title: "This Week", amount: summary.thisWeek, unit: model.unit) { EmptyView() }
-            SummaryCard(title: "This Month", amount: summary.thisMonth, unit: model.unit) { EmptyView() }
-            SummaryCard(title: "All Time", amount: summary.allTime, unit: model.unit) {
+            SummaryCard(title: "This Week", amount: summary.thisWeek, unit: unit) { EmptyView() }
+            SummaryCard(title: "This Month", amount: summary.thisMonth, unit: unit) { EmptyView() }
+            SummaryCard(title: "All Time", amount: summary.allTime, unit: unit) {
                 if let first = summary.firstEvent {
                     Text("Since \(first.formatted(.dateTime.month(.abbreviated).day().year()))")
                         .font(.caption)

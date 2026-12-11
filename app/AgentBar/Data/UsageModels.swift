@@ -29,6 +29,13 @@ enum SourceID: String, CaseIterable, Codable, Sendable, Hashable, Identifiable, 
     }
 }
 
+extension Calendar {
+    /// 0 = Monday … 6 = Sunday, regardless of the calendar's `firstWeekday`.
+    func mondayFirstWeekday(of date: Date) -> Int {
+        (component(.weekday, from: date) + 5) % 7
+    }
+}
+
 /// Which number the UI shows. Mirrors the core's `Metric`.
 enum DisplayUnit: String, CaseIterable, Codable, Sendable, Identifiable {
     case cost
@@ -188,6 +195,27 @@ struct GaugeState: Hashable, Sendable {
     var baselineDays: [Date]
     /// The logical day this gauge describes.
     var day: Date
+
+    /// Largest fill the app will represent; anything beyond is clamped (the ring draws at most
+    /// the final lap anyway).
+    static let maxFill: Double = 1_000
+
+    /// A copy safe to display: `fill` and `today` are finite and non-negative, and `baseline` is
+    /// either a finite positive number or `nil`. Applied once where provider results enter the
+    /// model, so views and the status item never see NaN or infinity.
+    func sanitized() -> GaugeState {
+        var g = self
+        g.fill = Self.clean(fill, max: Self.maxFill)
+        g.today = Self.clean(today, max: .greatestFiniteMagnitude)
+        if let b = baseline, !(b.isFinite && b > 0) { g.baseline = nil }
+        return g
+    }
+
+    /// Non-finite and negative values become 0; finite values are capped at `upper`.
+    static func clean(_ v: Double, max upper: Double) -> Double {
+        guard v.isFinite, v > 0 else { return 0 }
+        return min(v, upper)
+    }
 }
 
 /// Status of one source as known to the core plus a fresh filesystem scan.
@@ -210,10 +238,16 @@ struct SourceStatus: Hashable, Sendable, Identifiable {
     var id: SourceID { source }
 }
 
+/// Settings persisted by the core (the DB), shared with the CLI.
+///
+/// Launch at login is deliberately absent: `SMAppService.mainApp.status` is its only source of
+/// truth. Pure view preferences (unit, range, weekly span) live in `UserDefaults`; see `AppModel`.
 struct AppSettings: Hashable, Sendable {
     /// Hour (0–23) at which a logical day starts. Default 4.
     var rolloverHour: Int = 4
-    var launchAtLogin: Bool = true
+    /// Whether the first-launch source opt-in finished (core setting `onboarding_completed`).
+    /// Kept in the DB rather than `UserDefaults` so it can't drift from what was ingested.
+    var onboardingCompleted: Bool = false
     var priceRefreshEnabled: Bool = true
     var lastPriceRefresh: Date?
     var showUnpricedWarnings: Bool = true

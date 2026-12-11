@@ -9,8 +9,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether the (10x-billed, often queued) macOS job needs to run.
+  changes:
+    runs-on: ubuntu-latest
+    # paths-filter lists a PR's files through the API.
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      app: ${{ steps.filter.outputs.app }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            app:
+              - 'app/**'
+              - '.github/workflows/ci.yml'
+
+  # The core crates are platform-agnostic, so they build and test on Linux.
   rust:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@master
@@ -22,7 +42,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
+  # Runs only when the app or this workflow changed. When skipped, the job still reports
+  # (as skipped, which satisfies a required check).
   app:
+    needs: changes
+    if: needs.changes.outputs.app == 'true'
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,7 +61,8 @@ jobs:
       - run: brew install xcodegen
       - run: xcodegen generate
         working-directory: app
-      - run: >
+      - name: Build and test
+        run: >
           xcodebuild -project AgentBar.xcodeproj -scheme AgentBar -configuration Debug
-          -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+          -destination 'platform=macOS' test CODE_SIGNING_ALLOWED=NO
         working-directory: app
