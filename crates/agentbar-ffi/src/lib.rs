@@ -19,7 +19,7 @@ mod records;
 
 pub use records::*;
 
-use agentbar_core::archive::ArchiveError;
+use agentbar_core::archive::{self, ArchiveError};
 use agentbar_core::settings::Settings;
 use agentbar_core::{
     ArchiveSink, DayBoundary, Engine, Env, FolderSink, GetOutcome, IngestError, MachineInfo,
@@ -91,6 +91,19 @@ fn parse_tz(id: &str) -> Result<Tz> {
     id.parse().map_err(|_| CoreError::Failed {
         message: format!("unknown time zone {id:?}"),
     })
+}
+
+/// Create `root` if needed and prove a file can be written there. The probe
+/// file has the sink's temp-file prefix, so listings ignore it.
+fn check_writable(root: &Path) -> Result<()> {
+    let unavailable = || CoreError::DestinationUnavailable {
+        path: root.display().to_string(),
+    };
+    std::fs::create_dir_all(root).map_err(|_| unavailable())?;
+    let probe = root.join(format!(".tmp-write-check-{}", std::process::id()));
+    std::fs::write(&probe, b"").map_err(|_| unavailable())?;
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
 }
 
 /// `setting` key: unix ms when the user last turned `kind` on or off. A
@@ -440,6 +453,59 @@ impl AgentBarCore {
             writer.try_archive_push(&sink, info)?
         };
         Ok(report.into())
+    }
+
+    /// The stored archive destination (the app's own encoding), `None` if
+    /// never chosen.
+    pub fn archive_destination(&self) -> Result<Option<String>> {
+        Ok(self.reader.setting(archive::keys::DESTINATION)?)
+    }
+
+    /// Switch the archive to `destination` (stored as given) whose folder is
+    /// `to_root` (`None`: no archive). SPEC §9.6: the existing files of
+    /// `from_root` are copied first (other Macs' snapshots; this Mac's are
+    /// rewritten from the database), then the setting switches and this
+    /// Mac's history is pushed. A `to_root` that can't be written fails with
+    /// [`CoreError::DestinationUnavailable`] and changes nothing.
+    pub fn set_archive_destination(
+        &self,
+        destination: String,
+        from_root: Option<String>,
+        to_root: Option<String>,
+    ) -> Result<CoreSwitchReport> {
+        let writer = self.writer();
+        let mut report = CoreSwitchReport {
+            copied: 0,
+            already_there: 0,
+            not_local: 0,
+            push: None,
+        };
+        let Some(to_root) = to_root else {
+            writer
+                .store()
+                .set_setting(archive::keys::DESTINATION, &destination)?;
+            return Ok(report);
+        };
+        check_writable(Path::new(&to_root))?;
+        let to = Self::sink(&to_root);
+        if let Some(from_root) = from_root.filter(|f| *f != to_root) {
+            let from = Self::sink(&from_root);
+            // An unreachable old destination has nothing to copy.
+            if from.root().exists() {
+                let copy = archive::copy_archive(&from, &to, writer.store().machine_id())?;
+                report.copied = copy.copied;
+                report.already_there = copy.already_there;
+                report.not_local = copy.not_local.len() as u64;
+            }
+        }
+        writer.store().mark_owned_months_dirty()?;
+        writer
+            .store()
+            .set_setting(archive::keys::DESTINATION, &destination)?;
+        if !writer.store().dirty_months()?.is_empty() {
+            report.push = Some(writer.archive_push(&to, self.machine_info())?.into());
+        }
+        Ok(report)
     }
 
     /// Import other Macs' snapshots from `root` (the restore, on an empty

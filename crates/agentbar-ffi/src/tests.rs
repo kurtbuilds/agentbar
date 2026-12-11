@@ -340,3 +340,83 @@ fn price_refresh_records_time_and_rejects_bad_data() {
         Err(CoreError::Failed { .. })
     ));
 }
+
+#[test]
+fn switching_destination_copies_then_pushes() {
+    let a = Fx::new();
+    a.finish_onboarding();
+    a.core.ingest().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let path = |p: &str| dest.path().join(p).to_string_lossy().into_owned();
+    assert_eq!(a.core.archive_destination().unwrap(), None);
+
+    // Another Mac backs up to the old place.
+    let b = Fx::new();
+    b.finish_onboarding();
+    b.core.ingest().unwrap();
+    let r = b
+        .core
+        .set_archive_destination("old".into(), None, Some(path("old/AgentBar")))
+        .unwrap();
+    assert!(r.push.is_some());
+    let a_rows = a.core.archive_push(path("old/AgentBar"), true).unwrap();
+
+    // First choice: nothing to copy, this Mac's history is pushed.
+    let r = a
+        .core
+        .set_archive_destination("old".into(), None, Some(path("old/AgentBar")))
+        .unwrap();
+    assert_eq!(r.copied, 0);
+    assert_eq!(
+        r.push.unwrap().rows_exported,
+        a_rows.rows_exported,
+        "own months rewritten"
+    );
+    assert_eq!(
+        a.core.archive_destination().unwrap().as_deref(),
+        Some("old")
+    );
+
+    // Switch: b's machine.json is copied, a's history re-pushed.
+    let r = a
+        .core
+        .set_archive_destination(
+            "new".into(),
+            Some(path("old/AgentBar")),
+            Some(path("new/AgentBar")),
+        )
+        .unwrap();
+    assert!(r.copied >= 1, "{r:?}");
+    assert!(r.push.unwrap().rows_exported > 0);
+    let st = a.core.archive_status(Some(path("new/AgentBar"))).unwrap();
+    assert_eq!(st.machines.len(), 2);
+    assert_eq!(
+        a.core.archive_destination().unwrap().as_deref(),
+        Some("new")
+    );
+
+    // Not writable: nothing changes.
+    let file = dest.path().join("a-file");
+    std::fs::write(&file, b"").unwrap();
+    let bad = file.join("AgentBar").to_string_lossy().into_owned();
+    assert!(matches!(
+        a.core
+            .set_archive_destination("bad".into(), Some(path("new/AgentBar")), Some(bad)),
+        Err(CoreError::DestinationUnavailable { .. })
+    ));
+    assert_eq!(
+        a.core.archive_destination().unwrap().as_deref(),
+        Some("new")
+    );
+
+    // Only on this Mac.
+    let r = a
+        .core
+        .set_archive_destination("local".into(), Some(path("new/AgentBar")), None)
+        .unwrap();
+    assert!(r.push.is_none());
+    assert_eq!(
+        a.core.archive_destination().unwrap().as_deref(),
+        Some("local")
+    );
+}

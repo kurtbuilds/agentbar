@@ -86,10 +86,18 @@ protocol UsageProvider: Sendable {
     /// Pushes this Mac's changed months now ("Back up now").
     @discardableResult
     @concurrent func backUpNow() async throws -> ArchivePushReport
+    /// The automatic push (after an ingest that changed rows, and at quit): like `backUpNow`,
+    /// but returns `nil` instead of waiting when another process (the CLI) is ingesting, so
+    /// the caller retries later.
+    @concurrent func backUpInBackground() async throws -> ArchivePushReport?
     /// Imports other machines' snapshots. On an empty local DB this is the restore (SPEC §4.1
     /// Restore); afterwards it's the hourly pull. Re-importing is harmless.
     @discardableResult
     @concurrent func pullArchive() async throws -> ArchivePullReport
+}
+
+extension UsageProvider {
+    @concurrent func backUpInBackground() async throws -> ArchivePushReport? { try await backUpNow() }
 }
 
 /// Runs blocking work (synchronous Rust/UniFFI calls) on a dedicated dispatch queue and suspends

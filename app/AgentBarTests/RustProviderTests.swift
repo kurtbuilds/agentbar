@@ -72,6 +72,44 @@ import Testing
         await #expect(throws: ArchiveError.noArchive) { try await provider.backUpNow() }
     }
 
+    @Test func destinationIsStoredAndSwitchingKeepsTheArchive() async throws {
+        defer { cleanUp() }
+        try await provider.backUpNow()
+        let picked = dir.appending(path: "Picked")
+        try FileManager.default.createDirectory(at: picked, withIntermediateDirectories: true)
+        try await provider.setArchiveDestination(.folder(path: picked.path))
+        #expect(try await provider.backUpInBackground() != nil)
+
+        // Reopened, the provider uses the stored destination.
+        let reopened = try RustUsageProvider(paths: .relocated(to: dir), timeZone: .current)
+        let status = try await reopened.archiveStatus()
+        #expect(status.destination == .folder(path: picked.path))
+        #expect(status.location?.hasPrefix(picked.path) == true)
+        #expect(status.machines.count == 1 && status.machines[0].isThisMac)
+
+        // A folder that can't be written: nothing changes.
+        let file = dir.appending(path: "a-file")
+        try Data().write(to: file)
+        await #expect(throws: ArchiveError.self) {
+            try await reopened.setArchiveDestination(.folder(path: file.path))
+        }
+        #expect(try await reopened.archiveStatus().destination == .folder(path: picked.path))
+
+        try await reopened.setArchiveDestination(.thisMacOnly)
+        #expect(try await reopened.backUpInBackground() == nil)
+        let again = try RustUsageProvider(paths: .relocated(to: dir), timeZone: .current)
+        #expect(try await again.archiveStatus().destination == .thisMacOnly)
+    }
+
+    @Test func destinationKeysRoundTrip() {
+        defer { cleanUp() }
+        for d: ArchiveDestination in [.iCloudDrive, .thisMacOnly, .webService, .folder(path: "/Volumes/NAS/x")] {
+            #expect(ArchiveDestination(key: d.key) == d)
+        }
+        #expect(ArchiveDestination(key: "folder:") == nil)
+        #expect(ArchiveDestination(key: "bogus") == nil)
+    }
+
     @Test func coreDatesMapToLocalMidnight() {
         defer { cleanUp() }
         let d = CoreDate(year: 2026, month: 3, day: 29)

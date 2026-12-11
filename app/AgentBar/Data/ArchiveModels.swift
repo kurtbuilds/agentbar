@@ -46,6 +46,18 @@ enum ArchiveDestination: Hashable, Sendable {
         case .thisMacOnly: "local"
         }
     }
+
+    /// The destination `key` names (as stored in the core's settings).
+    init?(key: String) {
+        switch key {
+        case "icloud": self = .iCloudDrive
+        case "web": self = .webService
+        case "local": self = .thisMacOnly
+        case let k where k.hasPrefix("folder:") && k.count > "folder:".count:
+            self = .folder(path: String(k.dropFirst("folder:".count)))
+        default: return nil
+        }
+    }
 }
 
 /// Why the destination can't be written right now.
@@ -156,6 +168,9 @@ struct ArchivePullReport: Hashable, Sendable {
     var importedEvents: Int
     var machines: Int
     var finishedAt: Date
+    /// Snapshots that are iCloud placeholders; their download was requested and the next pull
+    /// imports them.
+    var notDownloaded: Int = 0
 }
 
 /// Errors the archive calls can throw. The real provider maps core errors onto these.

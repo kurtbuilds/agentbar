@@ -14,8 +14,10 @@ final class RustUsageProvider: UsageProvider {
     private let paths: AppPaths
     private let reads = BlockingCoreExecutor(label: "com.kurtbuilds.AgentBar.core.reads", concurrent: true)
     private let writes = BlockingCoreExecutor(label: "com.kurtbuilds.AgentBar.core.writes", qos: .utility)
-    /// The archive destination. Held in memory for now; I9 stores it in the core's settings.
-    private let destination = Mutex<ArchiveDestination>(.iCloudDrive)
+    /// The archive destination, stored in the core's settings (`archive.destination`).
+    /// `stored` is false until one was ever chosen (onboarding): iCloud Drive is the default,
+    /// but there's nothing to copy from it on the first choice.
+    private let destination: Mutex<(current: ArchiveDestination, stored: Bool)>
 
     static var calendar: Calendar { DashboardModel.calendar }
 
@@ -27,6 +29,8 @@ final class RustUsageProvider: UsageProvider {
         } catch {
             throw CoreFailure(error)
         }
+        let stored = (try? core.archiveDestination()).flatMap { $0 }.flatMap(ArchiveDestination.init(key:))
+        destination = Mutex((stored ?? .iCloudDrive, stored != nil))
     }
 
     /// The machine's time zone changed: day boundaries move.
@@ -172,7 +176,7 @@ final class RustUsageProvider: UsageProvider {
         }
     }
 
-    private var currentDestination: ArchiveDestination { destination.withLock { $0 } }
+    private var currentDestination: ArchiveDestination { destination.withLock { $0.current } }
 
     @concurrent func archiveStatus() async throws -> ArchiveStatus {
         let destination = currentDestination
@@ -199,13 +203,36 @@ final class RustUsageProvider: UsageProvider {
 
     @concurrent func setArchiveDestination(_ destination: ArchiveDestination) async throws {
         guard destination.isSupported else { throw ArchiveError.unsupportedDestination }
-        if archiveRoot(destination) != nil {
+        let to = archiveRoot(destination)
+        if to != nil {
             let probe = try await probeArchiveDestination(destination)
             if let reason = probe.availability.unavailableReason {
                 throw ArchiveError.destinationUnavailable(reason)
             }
         }
-        self.destination.withLock { $0 = destination }
+        let (current, stored) = self.destination.withLock { $0 }
+        let from = stored ? archiveRoot(current) : nil
+        // The core copies the old archive's files, then switches and pushes this Mac's history.
+        do {
+            _ = try await write { core in
+                try core.setArchiveDestination(destination: destination.key, fromRoot: from?.path, toRoot: to?.path)
+            }
+        } catch let failure as CoreFailure {
+            throw failure.archiveError(destination)
+        }
+        self.destination.withLock { $0 = (destination, true) }
+    }
+
+    @concurrent func backUpInBackground() async throws -> ArchivePushReport? {
+        let destination = currentDestination
+        guard let root = archiveRoot(destination) else { return nil }
+        do {
+            let r = try await write { try $0.archivePush(root: root.path, wait: false) }
+            return ArchivePushReport(filesWritten: r.monthsWritten.count, finishedAt: Date(ms: r.finishedMs))
+        } catch let failure as CoreFailure {
+            if case .Busy = failure.error { return nil }
+            throw failure.archiveError(destination)
+        }
     }
 
     @discardableResult
@@ -227,10 +254,23 @@ final class RustUsageProvider: UsageProvider {
         do {
             let r = try await write { try $0.archivePull(root: root.path) }
             let others = try await read { try $0.archiveStatus(root: root.path) }.machines.filter { !$0.isSelf }
+            requestDownloads(r.notLocalPaths, destination: destination)
             return ArchivePullReport(
-                importedEvents: Int(r.eventsUpserted), machines: others.count, finishedAt: Date(ms: r.finishedMs))
+                importedEvents: Int(r.eventsUpserted), machines: others.count, finishedAt: Date(ms: r.finishedMs),
+                notDownloaded: r.notLocalPaths.count)
         } catch let failure as CoreFailure {
             throw failure.archiveError(destination)
+        }
+    }
+}
+
+extension RustUsageProvider {
+    /// Asks iCloud Drive to download snapshots that are still placeholders; the next pull imports
+    /// them. Only for the real iCloud Drive (a relocated run's stand-in folder isn't ubiquitous).
+    func requestDownloads(_ paths: [String], destination: ArchiveDestination) {
+        guard destination == .iCloudDrive, !self.paths.isRelocated else { return }
+        for path in paths {
+            try? FileManager.default.startDownloadingUbiquitousItem(at: URL(fileURLWithPath: path))
         }
     }
 }
