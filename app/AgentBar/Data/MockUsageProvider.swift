@@ -14,6 +14,17 @@ enum MockScenario: String, Sendable {
     case empty
     /// Like `normal`, but Antigravity was installed after onboarding and isn't tracked yet.
     case newsource
+    /// First launch on a new Mac whose iCloud Drive already holds history from two other Macs:
+    /// onboarding offers to restore it.
+    case archiveRestore = "archive-restore"
+    /// Like `normal`, but the last successful backup was 9 days ago (and the last push failed).
+    case archiveStale = "archive-stale"
+    /// Like `normal`, but iCloud Drive is off, so the archive can't be reached.
+    case archiveUnavailable = "archive-unavailable"
+    /// Like `normal`, but the destination is "Only on this Mac".
+    case localOnly = "local-only"
+    /// Like `normal`, but AgentBar hadn't scanned for 32 days before this launch.
+    case archiveGap = "archive-gap"
 
     static func fromEnvironment() -> MockScenario {
         let raw = ProcessInfo.processInfo.environment["AGENTBAR_MOCK"]
@@ -22,7 +33,25 @@ enum MockScenario: String, Sendable {
     }
 
     /// Whether the app should present first-launch onboarding regardless of saved state.
-    var forcesOnboarding: Bool { self == .firstrun || self == .empty }
+    var forcesOnboarding: Bool { !hasIngested }
+
+    /// Whether the scenario starts with usage already ingested (onboarding done).
+    var hasIngested: Bool {
+        switch self {
+        case .firstrun, .empty, .archiveRestore: false
+        case .normal, .newsource, .archiveStale, .archiveUnavailable, .localOnly, .archiveGap: true
+        }
+    }
+
+    /// The iCloud Drive check this scenario implies. Scenarios about iCloud pin it so they look
+    /// the same on every Mac; the rest use the real check.
+    var iCloudCheck: ICloudDriveCheck {
+        switch self {
+        case .archiveUnavailable: .fixed(false)
+        case .archiveRestore: .fixed(true)
+        default: .system
+        }
+    }
 }
 
 /// Deterministic, realistic fake data shaped like the Rust core's results.
@@ -54,37 +83,60 @@ actor MockUsageProvider: UsageProvider {
     private let queryLatency: Duration
     private let ingestLatency: Duration
 
+    // Archive state (SPEC §4.1). Nothing here touches the filesystem except read-only checks of
+    // a picked folder; the iCloud "archive" is entirely in memory.
+    private let iCloud: ICloudDriveCheck
+    private var archiveDestination: ArchiveDestination = .iCloudDrive
+    /// What each destination holds: its machine folders.
+    private var archives: [ArchiveDestination: [ArchiveMachine]] = [:]
+    private var lastPush: Date?
+    private var lastPull: Date?
+    private var archiveError: String?
+    private var lastScan: Date?
+    private var scanGap: DateInterval?
+
     /// - Parameters:
     ///   - latency: Simulated time per query; previews and tests pass `.zero`.
+    ///   - iCloud: Whether iCloud Drive is on; defaults to what the scenario implies.
     init(
         scenario: MockScenario = .fromEnvironment(),
         now: @escaping @Sendable () -> Date = { Date() },
         latency: Duration = .milliseconds(40),
-        ingestLatency: Duration = .milliseconds(350)
+        ingestLatency: Duration = .milliseconds(350),
+        iCloud: ICloudDriveCheck? = nil
     ) {
         self.scenario = scenario
         self.nowProvider = now
         self.queryLatency = latency
         self.ingestLatency = ingestLatency
+        self.iCloud = iCloud ?? scenario.iCloudCheck
         // The core persists `onboarding_completed`; scenarios that already ingested have it set.
-        appSettings.onboardingCompleted = scenario == .normal || scenario == .newsource
+        appSettings.onboardingCompleted = scenario.hasIngested
         var cal = Calendar(identifier: .iso8601)
         cal.timeZone = .current
         cal.locale = .current
         self.calendar = cal
         switch scenario {
-        case .normal:
+        case .normal, .archiveStale, .archiveUnavailable, .localOnly, .archiveGap:
             ingested = true
             enabled = [.claude: true, .codex: true, .antigravity: true]
         case .newsource:
             ingested = true
             enabled = [.claude: true, .codex: true, .antigravity: false]
             newSources = [.antigravity]
-        case .firstrun, .empty:
+        case .firstrun, .empty, .archiveRestore:
             ingested = false
             enabled = [.claude: false, .codex: false, .antigravity: false]
         }
-        if ingested { records = Self.generate(calendar: cal, today: Self.logicalDay(now(), rollover: 4, calendar: cal)) }
+        let today = Self.logicalDay(now(), rollover: 4, calendar: cal)
+        if ingested { records = Self.generate(calendar: cal, today: today) }
+        let archive = Self.initialArchive(scenario, now: now(), today: today, calendar: cal)
+        archiveDestination = archive.destination
+        archives = archive.archives
+        lastPush = archive.lastPush
+        lastPull = archive.lastPull
+        archiveError = archive.error
+        lastScan = archive.lastScan
     }
 
     // MARK: - Calendar helpers
@@ -421,8 +473,8 @@ actor MockUsageProvider: UsageProvider {
     private func isDetected(_ s: SourceID) -> Bool {
         switch scenario {
         case .empty: false
-        case .firstrun: s != .antigravity
-        case .normal, .newsource: true
+        case .firstrun, .archiveRestore: s != .antigravity
+        case .normal, .newsource, .archiveStale, .archiveUnavailable, .localOnly, .archiveGap: true
         }
     }
 
@@ -499,10 +551,209 @@ actor MockUsageProvider: UsageProvider {
                 added += restored.count
             }
         }
+        recordScan()
+        // The core pushes after an ingest that changed rows (debounced); the mock pushes at once.
+        if added > 0, archiveDestination != .thisMacOnly, availability(of: archiveDestination).isAvailable {
+            push()
+        }
         return RefreshReport(newEvents: added, filesScanned: enabled.filter(\.value).count * 40, finishedAt: Date())
     }
 
     func settings() async throws -> AppSettings { appSettings }
 
     func updateSettings(_ settings: AppSettings) async throws { appSettings = settings }
+
+    // MARK: - Archive
+
+    /// Starting archive state per scenario.
+    private struct InitialArchive {
+        var destination: ArchiveDestination = .iCloudDrive
+        var archives: [ArchiveDestination: [ArchiveMachine]] = [:]
+        var lastPush: Date?
+        var lastPull: Date?
+        var error: String?
+        var lastScan: Date?
+    }
+
+    // Fixed, synthetic machine ids and generic model names (no real machine data).
+    private static let thisMacID = "6F1C2A9E-0B7D-4E43-9A51-3C8D2E7F1A04"
+
+    private static func machine(
+        _ id: String, _ name: String, thisMac: Bool = false, lastPush: Date?, firstDay: Date?, lastDay: Date?
+    ) -> ArchiveMachine {
+        ArchiveMachine(id: id, name: name, isThisMac: thisMac, lastPush: lastPush, firstDay: firstDay, lastDay: lastDay)
+    }
+
+    private static func initialArchive(
+        _ scenario: MockScenario, now: Date, today: Date, calendar: Calendar
+    ) -> InitialArchive {
+        func daysAgo(_ n: Double) -> Date { now.addingTimeInterval(-n * 86_400) }
+        func day(_ n: Int) -> Date { calendar.date(byAdding: .day, value: -n, to: today)! }
+        let since = anchor(month: 5, today: today, minDaysAgo: 120, calendar: calendar)
+        let first = calendar.date(byAdding: .day, value: -420, to: today)!
+
+        var a = InitialArchive()
+        switch scenario {
+        case .firstrun, .empty:
+            break
+        case .archiveRestore:
+            // A new Mac: iCloud Drive already holds two other Macs' history.
+            a.archives[.iCloudDrive] = [
+                machine("A3E0D1C4-5B6F-4782-9C1D-2E3F4A5B6C7D", "MacBook Air", lastPush: daysAgo(1.2), firstDay: first, lastDay: day(1)),
+                machine("0D9C8B7A-6E5F-4D3C-8B2A-1F0E9D8C7B6A", "Mac Studio", lastPush: daysAgo(64), firstDay: since, lastDay: day(64)),
+            ]
+        case .localOnly:
+            a.destination = .thisMacOnly
+            a.lastScan = now.addingTimeInterval(-3 * 3600)
+        case .normal, .newsource, .archiveStale, .archiveUnavailable, .archiveGap:
+            let lastPush: Date = switch scenario {
+            case .archiveStale: daysAgo(9.3)
+            case .archiveUnavailable: daysAgo(3.1)
+            default: now.addingTimeInterval(-2 * 3600)
+            }
+            a.lastPush = lastPush
+            a.lastPull = scenario == .archiveStale ? daysAgo(9.3) : now.addingTimeInterval(-40 * 60)
+            a.archives[.iCloudDrive] = [
+                machine(thisMacID, "MacBook Pro", thisMac: true, lastPush: lastPush, firstDay: first, lastDay: day(0)),
+                machine("B7C6D5E4-F3A2-4B1C-9D8E-7F6A5B4C3D2E", "Mac mini", lastPush: daysAgo(1.1), firstDay: since, lastDay: day(1)),
+            ]
+            switch scenario {
+            case .archiveStale: a.error = "iCloud Drive is full. Free up space or choose another destination."
+            case .archiveUnavailable: a.error = "iCloud Drive is off."
+            default: break
+            }
+            // In `archive-gap` the launch ingest ends a 32-day gap.
+            a.lastScan = scenario == .archiveGap ? daysAgo(32) : now.addingTimeInterval(-3 * 3600)
+        }
+        return a
+    }
+
+    /// Read-only reachability check. The mock never creates or writes anything.
+    private func availability(of destination: ArchiveDestination) -> ArchiveAvailability {
+        switch destination {
+        case .thisMacOnly, .webService:
+            return .notApplicable
+        case .iCloudDrive:
+            return iCloud.isAvailable() ? .available : .unavailable(.iCloudDriveOff)
+        case .folder(let path):
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory), isDirectory.boolValue else {
+                return .unavailable(.folderMissing)
+            }
+            return FileManager.default.isWritableFile(atPath: path) ? .available : .unavailable(.readOnly)
+        }
+    }
+
+    private func location(of destination: ArchiveDestination) -> String? {
+        switch destination {
+        case .iCloudDrive: ICloudDriveCheck.archiveDirectory.path
+        case .folder(let path): (path as NSString).appendingPathComponent("AgentBar")
+        case .webService, .thisMacOnly: nil
+        }
+    }
+
+    /// Records an ingest; remembers a 25+ day gap it ends.
+    private func recordScan() {
+        let now = nowProvider()
+        if let last = lastScan, now.timeIntervalSince(last) >= 25 * 86_400 {
+            scanGap = DateInterval(start: last, end: now)
+        }
+        lastScan = now
+    }
+
+    /// "Writes" this Mac's snapshots (in memory). Returns the number of month files.
+    @discardableResult
+    private func push() -> Int {
+        let now = nowProvider()
+        var machines = archives[archiveDestination] ?? []
+        let days = records.map(\.day)
+        let me = Self.machine(
+            Self.thisMacID, "MacBook Pro", thisMac: true, lastPush: now, firstDay: days.min(), lastDay: days.max())
+        let isFirstPush = !machines.contains { $0.isThisMac }
+        machines.removeAll { $0.isThisMac }
+        machines.insert(me, at: 0)
+        archives[archiveDestination] = machines
+        lastPush = now
+        archiveError = nil
+        guard let first = days.min() else { return 0 }
+        // The first push writes every month; later pushes only the current one.
+        return isFirstPush ? (calendar.dateComponents([.month], from: first, to: today).month ?? 0) + 1 : 1
+    }
+
+    func archiveStatus() async throws -> ArchiveStatus {
+        try await latency()
+        let machines = archives[archiveDestination] ?? []
+        return ArchiveStatus(
+            destination: archiveDestination, location: location(of: archiveDestination),
+            availability: availability(of: archiveDestination), lastPush: lastPush, lastPull: lastPull,
+            lastError: archiveError, machines: machines, hasExistingArchive: !machines.isEmpty,
+            filesNotDownloaded: 0, lastScan: lastScan, scanGap: scanGap)
+    }
+
+    func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe {
+        try await latency()
+        let availability = availability(of: destination)
+        var existing: ExistingArchive?
+        if availability.isAvailable, let machines = archives[destination], !machines.isEmpty {
+            // Events in the archive: what a restore would import.
+            let archived = ingested ? records : Self.generate(calendar: calendar, today: today)
+            existing = ExistingArchive(
+                machines: machines, firstDay: machines.compactMap(\.firstDay).min(),
+                events: Int(archived.reduce(0) { $0 + $1.amount.events }))
+        }
+        return ArchiveProbe(destination: destination, availability: availability, existing: existing)
+    }
+
+    func setArchiveDestination(_ destination: ArchiveDestination) async throws {
+        guard destination.isSupported else { throw ArchiveError.unsupportedDestination }
+        guard destination != archiveDestination else { return }
+        if destination != .thisMacOnly, let reason = availability(of: destination).unavailableReason {
+            throw ArchiveError.destinationUnavailable(reason)
+        }
+        // Copy the existing archive files over before switching (simulated).
+        try await latency(ingestLatency)
+        let old = archives[archiveDestination] ?? []
+        archiveDestination = destination
+        lastPull = nil
+        archiveError = nil
+        guard destination != .thisMacOnly else {
+            lastPush = nil
+            return
+        }
+        var merged = archives[destination] ?? []
+        for m in old where !merged.contains(where: { $0.id == m.id }) { merged.append(m) }
+        archives[destination] = merged
+        if ingested { push() } else { lastPush = nil }
+    }
+
+    func backUpNow() async throws -> ArchivePushReport {
+        try reachableDestination()
+        try await latency(ingestLatency)
+        return ArchivePushReport(filesWritten: push(), finishedAt: nowProvider())
+    }
+
+    func pullArchive() async throws -> ArchivePullReport {
+        try reachableDestination()
+        try await latency(ingestLatency)
+        let others = (archives[archiveDestination] ?? []).filter { !$0.isThisMac }
+        var imported = 0
+        if !ingested && !others.isEmpty {
+            // Restore into an empty store: the other Macs' history, before any local scan.
+            ingested = true
+            records = Self.generate(calendar: calendar, today: today)
+            imported = Int(records.reduce(0) { $0 + $1.amount.events })
+        }
+        lastPull = nowProvider()
+        archiveError = nil
+        return ArchivePullReport(importedEvents: imported, machines: others.count, finishedAt: nowProvider())
+    }
+
+    /// Throws (and records the error, like the core does) unless the destination can be used.
+    private func reachableDestination() throws {
+        guard archiveDestination != .thisMacOnly else { throw ArchiveError.noArchive }
+        if let reason = availability(of: archiveDestination).unavailableReason {
+            archiveError = ArchiveError.destinationUnavailable(reason).localizedDescription
+            throw ArchiveError.destinationUnavailable(reason)
+        }
+    }
 }

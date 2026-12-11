@@ -34,15 +34,12 @@ struct DetailView: View {
 }
 
 private struct DashboardContent: View {
-    @Environment(AppModel.self) private var model
     let snapshot: DashboardSnapshot
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                if snapshot.source != .codex && snapshot.source != .antigravity && RetentionTip.applies(model) {
-                    RetentionTip()
-                }
+                ArchiveNotices()
                 SummaryCards(snapshot: snapshot)
                 WeekdayChart(snapshot: snapshot)
                 WeeklyChart(snapshot: snapshot)

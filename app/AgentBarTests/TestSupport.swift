@@ -24,11 +24,12 @@ actor ScriptedProvider: UsageProvider {
     private var failSettingsWrites = false
     private var poisonGauge = false
 
-    init(scenario: MockScenario = .normal, clock: TestClock? = nil) {
+    init(scenario: MockScenario = .normal, clock: TestClock? = nil, iCloud: ICloudDriveCheck = .fixed(true)) {
         if let clock {
-            base = MockUsageProvider(scenario: scenario, now: { clock.now }, latency: .zero, ingestLatency: .zero)
+            base = MockUsageProvider(
+                scenario: scenario, now: { clock.now }, latency: .zero, ingestLatency: .zero, iCloud: iCloud)
         } else {
-            base = MockUsageProvider(scenario: scenario, latency: .zero, ingestLatency: .zero)
+            base = MockUsageProvider(scenario: scenario, latency: .zero, ingestLatency: .zero, iCloud: iCloud)
         }
     }
 
@@ -99,6 +100,7 @@ actor ScriptedProvider: UsageProvider {
 
     func refresh() async throws -> RefreshReport {
         refreshCount += 1
+        archiveCalls.append("refresh")
         if refreshDelay > .zero { try await Task.sleep(for: refreshDelay) }
         return try await base.refresh()
     }
@@ -114,12 +116,34 @@ actor ScriptedProvider: UsageProvider {
         settingsWrites.append(settings)
         try await base.updateSettings(settings)
     }
+
+    // Archive: forwarded, with a call log for ordering tests.
+    private(set) var archiveCalls: [String] = []
+
+    func archiveStatus() async throws -> ArchiveStatus { try await base.archiveStatus() }
+    func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe {
+        try await base.probeArchiveDestination(destination)
+    }
+    func setArchiveDestination(_ destination: ArchiveDestination) async throws {
+        archiveCalls.append("set:\(destination.key)")
+        try await base.setArchiveDestination(destination)
+    }
+    func backUpNow() async throws -> ArchivePushReport {
+        archiveCalls.append("push")
+        return try await base.backUpNow()
+    }
+    func pullArchive() async throws -> ArchivePullReport {
+        archiveCalls.append("pull")
+        return try await base.pullArchive()
+    }
 }
 
 @MainActor
-func makeModel(_ provider: any UsageProvider) -> AppModel {
-    let defaults = UserDefaults(suiteName: "AgentBarTests-\(UUID().uuidString)")!
-    return AppModel(provider: provider, defaults: defaults, loginItem: LoginItemController(registersOnFirstLaunch: false))
+func makeModel(_ provider: any UsageProvider, iCloud: ICloudDriveCheck = .fixed(true), defaults: UserDefaults? = nil) -> AppModel {
+    let defaults = defaults ?? UserDefaults(suiteName: "AgentBarTests-\(UUID().uuidString)")!
+    return AppModel(
+        provider: provider, defaults: defaults, loginItem: LoginItemController(registersOnFirstLaunch: false),
+        iCloud: iCloud)
 }
 
 func logicalToday() -> Date {

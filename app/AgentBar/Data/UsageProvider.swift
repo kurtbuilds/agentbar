@@ -64,6 +64,27 @@ protocol UsageProvider: Sendable {
     /// Settings persisted by the core (including whether onboarding finished).
     @concurrent func settings() async throws -> AppSettings
     @concurrent func updateSettings(_ settings: AppSettings) async throws
+
+    // MARK: Archive (SPEC §4.1, §9.6)
+
+    /// Destination, health (last push/pull, last error), the Macs found in the archive and the
+    /// last two ingest times. Cheap: reads `setting` plus a listing of the destination.
+    @concurrent func archiveStatus() async throws -> ArchiveStatus
+    /// Looks at a destination without choosing it or writing anything: is it reachable, and does
+    /// it already hold an archive (for the restore offer)?
+    @concurrent func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe
+    /// Switches the destination. When moving from one archive to another the core first copies
+    /// the existing archive files to the new place, then switches and pushes. An archive already
+    /// at the new place is merged on the next pull. Throws `ArchiveError.unsupportedDestination`
+    /// for `.webService` and `.destinationUnavailable` if the new place can't be written.
+    @concurrent func setArchiveDestination(_ destination: ArchiveDestination) async throws
+    /// Pushes this Mac's changed months now ("Back up now").
+    @discardableResult
+    @concurrent func backUpNow() async throws -> ArchivePushReport
+    /// Imports other machines' snapshots. On an empty local DB this is the restore (SPEC §4.1
+    /// Restore); afterwards it's the hourly pull. Re-importing is harmless.
+    @discardableResult
+    @concurrent func pullArchive() async throws -> ArchivePullReport
 }
 
 /// Runs blocking work (synchronous Rust/UniFFI calls) on one dedicated serial queue and suspends

@@ -7,7 +7,9 @@ import Testing
 struct DashboardModelTests {
     @Test("A slow, superseded load never overwrites the newer selection")
     func supersededLoadIsDropped() async throws {
-        let provider = ScriptedProvider()
+        // A frozen clock: today's partial-day amounts scale with the time of day, so comparing
+        // two summaries taken 400 ms apart needs a fixed "now".
+        let provider = ScriptedProvider(clock: TestClock())
         await provider.setDelay(.milliseconds(400), for: nil)  // Overall is slow
         let dashboard = DashboardModel(provider: provider)
         dashboard.isActive = true

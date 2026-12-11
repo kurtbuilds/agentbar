@@ -1,13 +1,23 @@
 import SwiftUI
 
+enum SettingsTab: String, Sendable {
+    case general
+    case sources
+    case archive
+}
+
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
-    @AppStorage("settingsTab") private var tab = "general"
+    @AppStorage(SettingsView.tabKey) private var tab = SettingsTab.general
+
+    /// `UserDefaults` key of the selected tab (also settable at launch: `-settingsTab archive`).
+    static let tabKey = "settingsTab"
 
     var body: some View {
         TabView(selection: $tab) {
-            Tab("General", systemImage: "gearshape", value: "general") { GeneralSettings() }
-            Tab("Sources", systemImage: "externaldrive.connected.to.line.below", value: "sources") { SourcesSettings() }
+            Tab("General", systemImage: "gearshape", value: SettingsTab.general) { GeneralSettings() }
+            Tab("Sources", systemImage: "externaldrive.connected.to.line.below", value: SettingsTab.sources) { SourcesSettings() }
+            Tab("Archive", systemImage: "archivebox", value: SettingsTab.archive) { ArchiveSettings() }
         }
         .frame(width: 560)
         .task {
@@ -15,6 +25,13 @@ struct SettingsView: View {
             await model.loadSettings()
             await model.reloadSourcesAndBadges()
         }
+    }
+
+    /// Opens the Settings window on `tab`.
+    @MainActor
+    static func open(_ tab: SettingsTab, model: AppModel) {
+        UserDefaults.standard.set(tab.rawValue, forKey: tabKey)
+        model.openSettings?()
     }
 }
 
