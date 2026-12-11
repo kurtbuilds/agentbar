@@ -403,7 +403,7 @@ fn commit_file_prices_rows_in_the_same_transaction() {
     known.event.model = "claude-sonnet-4-6".into();
     let mut unknown = ev("b", 1, tb(1, 0, 0));
     unknown.event.model = "mystery".into();
-    s.commit_file(&[known, unknown], &cursor, &p).unwrap();
+    s.commit_file(&[known, unknown], &cursor, None, &p).unwrap();
     let a = s.get_event(SourceKind::Claude, "a").unwrap().unwrap();
     assert!(a.cost_usd.unwrap() > 0.0);
     assert_eq!(a.price_version, Some(p.version()));
@@ -414,7 +414,7 @@ fn commit_file_prices_rows_in_the_same_transaction() {
     // A merge that grows tokens is repriced at commit too.
     let mut grown = ev("a", 1, tb(2_000_000, 0, 0));
     grown.event.model = "claude-sonnet-4-6".into();
-    s.commit_file(&[grown], &cursor, &p).unwrap();
+    s.commit_file(&[grown], &cursor, None, &p).unwrap();
     let a2 = s.get_event(SourceKind::Claude, "a").unwrap().unwrap();
     assert!((a2.cost_usd.unwrap() - 2.0 * a.cost_usd.unwrap()).abs() < 1e-9);
 }
@@ -472,6 +472,9 @@ fn migrates_a_v1_database() {
     assert_eq!(s.schema_version().unwrap(), SCHEMA_VERSION);
     let got = s.get_event(SourceKind::Claude, "k").unwrap().unwrap();
     assert_eq!(got.parser_version, 0);
+    // Existing rows were ingested here; their log is unknown.
+    assert_eq!(got.origin_machine.as_deref(), Some(s.machine_id()));
+    assert_eq!(got.origin_file, None);
     // Any versioned parser replaces legacy rows.
     s.upsert_events(&[versioned("k", 1, tb(5, 0, 0), 1)])
         .unwrap();
@@ -603,4 +606,107 @@ fn absurd_stored_values_do_not_break_queries() {
     crate::aggregate::projects(&r, &f, &b, Metric::Cost).unwrap();
     crate::aggregate::by_model(&r, &f, &b).unwrap();
     crate::gauge::gauge(&r, &f, &b, now, Metric::Cost).unwrap();
+}
+
+#[test]
+fn machine_id_is_a_uuid_created_once_per_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("a.sqlite");
+    let id = Store::open(&path).unwrap().machine_id().to_string();
+    let parts: Vec<&str> = id.split('-').collect();
+    assert_eq!(
+        parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+        [8, 4, 4, 4, 12]
+    );
+    assert!(id.chars().all(|c| c == '-' || c.is_ascii_hexdigit()));
+    assert!(!id.chars().any(|c| c.is_ascii_uppercase()));
+    assert!(parts[2].starts_with('4'), "version 4: {id}");
+    assert!(
+        matches!(&parts[3][..1], "8" | "9" | "a" | "b"),
+        "variant: {id}"
+    );
+    let reopened = Store::open(&path).unwrap();
+    assert_eq!(reopened.machine_id(), id);
+    assert_eq!(
+        reopened.setting(MACHINE_ID_KEY).unwrap().as_deref(),
+        Some(&*id)
+    );
+    assert_ne!(Store::open_in_memory().unwrap().machine_id(), id);
+}
+
+fn origin(machine: &str, file: Option<&str>) -> Origin {
+    Origin {
+        machine: Some(machine.into()),
+        file: file.map(Into::into),
+    }
+}
+
+#[test]
+fn provenance_merges_to_the_smallest_machine_and_first_file() {
+    let s = Store::open_in_memory().unwrap();
+    let e = [ev("a", 1, tb(5, 0, 0))];
+    let get = || s.get_event(SourceKind::Claude, "a").unwrap().unwrap();
+    assert_eq!(s.upsert_events_from(&e, &origin("m-b", None)).unwrap(), 1);
+    assert_eq!(get().origin_machine.as_deref(), Some("m-b"));
+    assert_eq!(get().origin_file, None);
+    // A larger id does not take the row; nothing changes.
+    assert_eq!(s.upsert_events_from(&e, &origin("m-c", None)).unwrap(), 0);
+    // A smaller id takes it even though the tokens are unchanged; a local
+    // file fills the empty origin file.
+    let n = s
+        .upsert_events_from(&e, &origin("m-a", Some("f1")))
+        .unwrap();
+    assert_eq!(n, 1);
+    assert_eq!(get().origin_machine.as_deref(), Some("m-a"));
+    assert_eq!(get().origin_file.as_deref(), Some("f1"));
+    assert!(get().price_version.is_none());
+    // The first file is kept; a newer parser replacing the values does not
+    // change the provenance.
+    let mut newer = ev("a", 1, tb(3, 0, 0));
+    newer.parser_version = 2;
+    s.upsert_events_from(&[newer], &origin("m-b", Some("f2")))
+        .unwrap();
+    assert_eq!(get().tokens.input, 3);
+    assert_eq!(get().origin_machine.as_deref(), Some("m-a"));
+    assert_eq!(get().origin_file.as_deref(), Some("f1"));
+    // No claimed machine leaves the owner alone.
+    let none = Origin::default();
+    assert_eq!(
+        s.upsert_events_from(&[ev("a", 1, tb(3, 0, 0))], &none)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn upsert_events_claims_rows_for_this_machine() {
+    let s = Store::open_in_memory().unwrap();
+    s.upsert_events(&[ev("a", 1, tb(5, 0, 0))]).unwrap();
+    let got = s.get_event(SourceKind::Claude, "a").unwrap().unwrap();
+    assert_eq!(got.origin_machine.as_deref(), Some(s.machine_id()));
+    assert_eq!(got.origin_file, None);
+}
+
+#[test]
+fn delete_events_from_files_keeps_rows_of_other_files() {
+    let s = Store::open_in_memory().unwrap();
+    s.upsert_events_from(&[ev("a", 1, tb(1, 0, 0))], &origin("m", Some("f1")))
+        .unwrap();
+    s.upsert_events_from(&[ev("b", 1, tb(1, 0, 0))], &origin("m", Some("f2")))
+        .unwrap();
+    s.upsert_events_from(&[ev("c", 1, tb(1, 0, 0))], &origin("m", None))
+        .unwrap();
+    let files = ["f1".to_string()].into_iter().collect();
+    assert_eq!(
+        s.delete_events_from_files(SourceKind::Claude, &files)
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        s.delete_events_from_files(SourceKind::Codex, &files)
+            .unwrap(),
+        0
+    );
+    assert!(s.get_event(SourceKind::Claude, "a").unwrap().is_none());
+    assert_eq!(s.event_count(None).unwrap(), 2);
 }

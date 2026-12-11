@@ -1,6 +1,7 @@
 use super::*;
 use crate::model::{TokenBreakdown, UsageEvent};
 use crate::parser::ParseOutput;
+use crate::store::Origin;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -643,6 +644,106 @@ fn rebuild_source_drops_rows_with_stale_keys() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn rebuild_source_keeps_rows_from_vanished_logs_and_imports() {
+    let fx = Fixture::new();
+    let live = fx.file("a.jsonl");
+    let gone = fx.file("b.jsonl");
+    write(&live, "old-key 1000 5\n");
+    write(&gone, "kept 2000 7\n");
+    let e = fx.engine();
+    e.ingest().unwrap();
+    // A row imported from the archive has no origin file.
+    let imported = Origin {
+        machine: Some("another-mac".into()),
+        file: None,
+    };
+    let rec = EventRecord {
+        event: UsageEvent {
+            source: SourceKind::Claude,
+            dedup_key: "imported".into(),
+            ts_ms: T0,
+            model: "m".into(),
+            session_id: None,
+            cwd: None,
+            tokens: TokenBreakdown {
+                input: 9,
+                ..Default::default()
+            },
+        },
+        project: None,
+        parser_version: 1,
+    };
+    e.store().upsert_events_from(&[rec], &imported).unwrap();
+    // Claude Code deletes an old transcript, then the key format changes.
+    std::fs::remove_file(&gone).unwrap();
+    write(&live, "new-key 1000 5\n");
+    let r = e.rebuild_source(SourceKind::Claude).unwrap();
+    assert_eq!(source_report(&r).files_parsed, 1);
+    let keys = |k: &str| e.store().get_event(SourceKind::Claude, k).unwrap();
+    assert!(keys("old-key").is_none(), "row of a live log is re-derived");
+    assert!(keys("new-key").is_some());
+    assert_eq!(keys("kept").unwrap().tokens.input, 7, "vanished log");
+    let imp = keys("imported").unwrap();
+    assert_eq!(imp.origin_file, None);
+    assert_eq!(imp.origin_machine.as_deref(), Some("another-mac"));
+    assert_eq!(e.store().event_count(None).unwrap(), 3);
+}
+
+#[test]
+fn rebuild_of_a_disabled_source_deletes_nothing() {
+    let fx = Fixture::new();
+    write(&fx.file("a.jsonl"), "k1 1000 5\n");
+    let e = fx.engine();
+    e.ingest().unwrap();
+    e.store()
+        .set_source_enabled(SourceKind::Claude, false)
+        .unwrap();
+    let r = e.rebuild_source(SourceKind::Claude).unwrap();
+    assert!(r.sources.is_empty());
+    assert_eq!(e.store().event_count(None).unwrap(), 1);
+}
+
+#[test]
+fn ingested_rows_record_their_origin() {
+    let fx = Fixture::new();
+    let f = fx.file("a.jsonl");
+    write(&f, "k1 1000 5\n");
+    let e = fx.engine();
+    e.ingest().unwrap();
+    let row = e
+        .store()
+        .get_event(SourceKind::Claude, "k1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.origin_machine.as_deref(), Some(e.store().machine_id()));
+    assert_eq!(row.origin_file, Some(origin_file_hash(&f)));
+}
+
+#[test]
+fn origin_file_hash_uses_the_canonical_path() {
+    let fx = Fixture::new();
+    let f = fx.file("a.jsonl");
+    write(&f, "");
+    let indirect = fx.root().join("../claude/a.jsonl");
+    let link = fx.dir.path().join("link");
+    std::os::unix::fs::symlink(fx.root(), &link).unwrap();
+    let h = origin_file_hash(&f);
+    assert_eq!(h.len(), 16);
+    assert_eq!(origin_file_hash(&indirect), h);
+    assert_eq!(origin_file_hash(&link.join("a.jsonl")), h);
+    assert_ne!(origin_file_hash(&fx.file("b.jsonl")), h);
+    // Stable across runs: pinned value for a path that does not exist.
+    assert_eq!(
+        origin_file_hash(Path::new("/nonexistent/agentbar/x.jsonl")),
+        format!(
+            "{:016x}",
+            fnv1a(b"/nonexistent/agentbar/x.jsonl".iter().copied())
+        )
+    );
+    assert_eq!(fnv1a(*b"a"), 0xaf63_dc4c_8601_ec8c);
 }
 
 #[test]

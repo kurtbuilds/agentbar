@@ -81,6 +81,27 @@ pub(super) const MIGRATIONS: &[&str] = &[
     CREATE INDEX usage_event_unpriced ON usage_event(source_id) WHERE price_version IS NULL;
     ALTER TABLE file_cursor ADD COLUMN prefix_hash INTEGER;
     "#,
+    // v3 — provenance for the archive (SPEC §4.1):
+    // - setting `machine_id`: a random UUID v4, created once, here, so every
+    //   database has one before any row needs it.
+    // - usage_event.origin_machine: the machine that owns (exports) the row.
+    //   Rows that already exist were ingested on this machine.
+    // - usage_event.origin_file: hash of the canonical path of the log the
+    //   row was last ingested from (`ingest::origin_file_hash`); NULL for
+    //   rows that did not come from a local log (archive imports, legacy
+    //   rows until their file is re-parsed).
+    r#"
+    INSERT INTO setting (key, value)
+    SELECT 'machine_id',
+        lower(hex(randomblob(4))) || '-' || lower(hex(randomblob(2))) || '-4' ||
+        substr(lower(hex(randomblob(2))), 2) || '-' ||
+        substr('89ab', 1 + (abs(random()) % 4), 1) || substr(lower(hex(randomblob(2))), 2) ||
+        '-' || lower(hex(randomblob(6)))
+    WHERE NOT EXISTS (SELECT 1 FROM setting WHERE key = 'machine_id');
+    ALTER TABLE usage_event ADD COLUMN origin_machine TEXT;
+    ALTER TABLE usage_event ADD COLUMN origin_file TEXT;
+    UPDATE usage_event SET origin_machine = (SELECT value FROM setting WHERE key = 'machine_id');
+    "#,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

@@ -29,5 +29,5 @@ pub use query::{
     Amount, DateRange, DayPoint, Filter, Gauge, GaugeMode, HeatCell, Metric, ProjectRow,
     SourceAmount, Summary, WeekPoint, WeekdayPoint,
 };
-pub use store::{Queries, Reader, Store, StoreError};
+pub use store::{Origin, Queries, Reader, Store, StoreError};
 pub use time::DayBoundary;
