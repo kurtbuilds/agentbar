@@ -19,6 +19,11 @@
 //!        `#9.#10`, decoded by inference pinned to the session's lifetime;
 //!     3. later agy: `#9` holds cache metadata, and the time comes from the
 //!        `steps` table (`step_type = 15`), joined by response id or index.
+//!        Rows with no matching step are interpolated between the nearest
+//!        dated rows.
+//!
+//!   A row nothing dates falls back to the session created-at, then to the
+//!   file's birth time (never its mtime, which moves on every rewrite).
 //! - `trajectory_metadata_blob`: `#1.#1` workspace `file://` URI, `#2`
 //!   created-at `{#1 seconds, #2 nanos}`.
 //!
@@ -27,7 +32,9 @@
 use super::protobuf::{
     fixed64_field, message_field, non_empty_string_field, string_field, varint_field,
 };
-use super::util::{counts_plausible, dedup_paths, file_name_ends_with, mtime_ms, walk_files};
+use super::util::{
+    birth_ms, counts_plausible, dedup_paths, file_name_ends_with, io_err, walk_files,
+};
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
 use rusqlite::{Connection, OpenFlags};
@@ -77,13 +84,17 @@ impl SourceParser for AntigravityParser {
             path: path.to_path_buf(),
             message: format!("sqlite: {e}"),
         };
-        let conn = open_readonly(path).map_err(fmt)?;
+        let db = open_readonly(path).map_err(|e| match e {
+            OpenError::Sqlite(e) => fmt(e),
+            OpenError::Io(e) => io_err(path, e),
+        })?;
         let session_id = path
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("unknown")
             .to_string();
-        let (events, skipped) = parse_conn(&conn, &session_id, || mtime_ms(path)).map_err(fmt)?;
+        let (events, skipped) =
+            parse_conn(&db.conn, &session_id, || birth_ms(path)).map_err(fmt)?;
         Ok(ParseOutput {
             events,
             resume: Resume::default(),
@@ -98,33 +109,71 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Open a conversation database without ever blocking or modifying it.
+/// A read-only connection, plus the private copy it reads when the original
+/// could not be read in place (dropped after the connection).
+struct ReadOnlyDb {
+    conn: Connection,
+    _copy: Option<tempfile::TempDir>,
+}
+
+enum OpenError {
+    Sqlite(rusqlite::Error),
+    Io(std::io::Error),
+}
+
+/// Open a conversation database without ever blocking or modifying it, and
+/// without creating anything next to it.
 ///
 /// - `mode=ro` + `SQLITE_OPEN_READ_ONLY`, `PRAGMA query_only`: no writes.
 /// - When there is no live WAL (`-wal` missing or empty, i.e. the agent is
 ///   not mid-session) the file is opened `immutable=1`: no locks and no
 ///   `-wal`/`-shm` files are created. A plain read-only open of a WAL-mode
 ///   database would otherwise create both next to it.
-/// - With a live WAL we must read through it to see recent turns, so we join
-///   as an ordinary WAL reader, which never blocks the writer.
+/// - With a live WAL *and* its `-shm` index we must read through the WAL to
+///   see recent turns, so we join as an ordinary WAL reader, which never
+///   blocks the writer.
+/// - A live WAL *without* `-shm` (the writer crashed, or someone deleted the
+///   index): joining would create `-shm` next to the agent's database, so
+///   the database and its WAL are copied into a private temporary directory
+///   (conversation databases are small) and the copy is read instead.
 /// - One deferred transaction gives all queries the same snapshot.
-fn open_readonly(path: &Path) -> rusqlite::Result<Connection> {
+fn open_readonly(path: &Path) -> Result<ReadOnlyDb, OpenError> {
     let live_wal = std::fs::metadata(sibling(path, "-wal")).is_ok_and(|m| m.len() > 0);
+    let has_shm = std::fs::symlink_metadata(sibling(path, "-shm")).is_ok();
+    let (target, copy) = if live_wal && !has_shm {
+        let dir = tempfile::Builder::new()
+            .prefix("agentbar-agy-")
+            .tempdir()
+            .map_err(OpenError::Io)?;
+        let copy = dir.path().join("conversation.db");
+        std::fs::copy(path, &copy).map_err(OpenError::Io)?;
+        // A WAL frame torn by a concurrent writer fails its checksum and is
+        // ignored by SQLite, so an unsynchronized copy is still consistent
+        // (at worst it misses the newest frames, read on the next parse).
+        std::fs::copy(sibling(path, "-wal"), sibling(&copy, "-wal")).map_err(OpenError::Io)?;
+        (copy, Some(dir))
+    } else {
+        (path.to_path_buf(), None)
+    };
     let uri = format!(
         "file:{}?mode=ro{}",
-        uri_escape(&path.to_string_lossy()),
+        uri_escape(&target.to_string_lossy()),
         if live_wal { "" } else { "&immutable=1" }
     );
-    let conn = Connection::open_with_flags(
-        uri,
-        OpenFlags::SQLITE_OPEN_READ_ONLY
-            | OpenFlags::SQLITE_OPEN_URI
-            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )?;
-    conn.busy_timeout(std::time::Duration::from_millis(500))?;
-    conn.pragma_update(None, "query_only", true)?;
-    conn.execute_batch("BEGIN DEFERRED")?;
-    Ok(conn)
+    let open = || -> rusqlite::Result<Connection> {
+        let conn = Connection::open_with_flags(
+            &uri,
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+                | OpenFlags::SQLITE_OPEN_URI
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(std::time::Duration::from_millis(500))?;
+        conn.pragma_update(None, "query_only", true)?;
+        conn.execute_batch("BEGIN DEFERRED")?;
+        Ok(conn)
+    };
+    let conn = open().map_err(OpenError::Sqlite)?;
+    Ok(ReadOnlyDb { conn, _copy: copy })
 }
 
 fn uri_escape(path: &str) -> String {
@@ -151,7 +200,8 @@ fn table_exists(conn: &Connection, name: &str) -> rusqlite::Result<bool> {
 struct GenContext<'a> {
     session_id: &'a str,
     cwd: Option<&'a str>,
-    /// Per-row fallback: decoded created-at, else the file mtime.
+    /// Last-resort time for a row nothing else dates: the decoded
+    /// created-at, else the file's birth time.
     session_timestamp: i64,
     /// Decoded created-at only; the sole anchor for inferred 1.1.18 times.
     session_anchor: Option<i64>,
@@ -163,7 +213,7 @@ struct GenContext<'a> {
 fn parse_conn(
     conn: &Connection,
     session_id: &str,
-    mtime: impl FnOnce() -> i64,
+    birth: impl FnOnce() -> i64,
 ) -> rusqlite::Result<(Vec<UsageEvent>, u64)> {
     // Not an Antigravity generation database at all: nothing to read.
     if !table_exists(conn, "gen_metadata")? {
@@ -189,7 +239,7 @@ fn parse_conn(
     let ctx = GenContext {
         session_id,
         cwd: meta.workspace.as_deref(),
-        session_timestamp: meta.created_ms.unwrap_or_else(mtime),
+        session_timestamp: meta.created_ms.unwrap_or_else(birth),
         session_anchor: meta.created_ms,
         session_models: &models,
         step_timestamps: &steps,
@@ -199,16 +249,60 @@ fn parse_conn(
     let (mut events, mut skipped) = (Vec::new(), 0);
     for (n, (idx, blob)) in rows.iter().enumerate() {
         match decode_gen_row(blob, &ctx, &mut seen, *idx, n) {
-            GenRow::Event(e) => events.push(e),
+            GenRow::Event(e, dated) => events.push(Dated {
+                row: n,
+                event: e,
+                dated,
+            }),
             GenRow::Ignored => {}
             GenRow::Implausible => skipped += 1,
         }
     }
-    Ok((events, skipped))
+    date_from_neighbours(&mut events);
+    Ok((events.into_iter().map(|d| d.event).collect(), skipped))
+}
+
+/// An event, its row position, and whether its time came from the row
+/// itself (`chatModel.#9` or the `steps` table) rather than the fallback.
+struct Dated {
+    row: usize,
+    event: UsageEvent,
+    dated: bool,
+}
+
+/// Newer agy versions only date turns through the `steps` table, and some
+/// rows (continuations, tool turns) have no matching step. Instead of the
+/// session's creation time (which puts a long session's tail on its first
+/// day), such a row takes a time interpolated by row position between the
+/// nearest dated rows before and after it, or the nearest one on its only
+/// side. With no dated row at all, the session fallback stays.
+fn date_from_neighbours(events: &mut [Dated]) {
+    let dated: Vec<(usize, i64)> = events
+        .iter()
+        .filter(|d| d.dated)
+        .map(|d| (d.row, d.event.ts_ms))
+        .collect();
+    if dated.is_empty() {
+        return;
+    }
+    for d in events.iter_mut().filter(|d| !d.dated) {
+        let after = dated.partition_point(|&(row, _)| row < d.row);
+        let before = after.checked_sub(1).map(|i| dated[i]);
+        d.event.ts_ms = match (before, dated.get(after).copied()) {
+            (Some((r0, t0)), Some((r1, t1))) => {
+                let (r0, t0, r1, t1) = (r0 as i128, t0 as i128, r1 as i128, t1 as i128);
+                let t = t0 + (t1 - t0) * (d.row as i128 - r0) / (r1 - r0);
+                i64::try_from(t).unwrap_or(d.event.ts_ms)
+            }
+            (Some((_, t)), None) | (None, Some((_, t))) => t,
+            (None, None) => d.event.ts_ms,
+        };
+    }
 }
 
 enum GenRow {
-    Event(UsageEvent),
+    /// The event, and whether its time is the row's own (see [`Dated`]).
+    Event(UsageEvent, bool),
     /// Zero usage, an already seen response id, or an undecodable blob.
     Ignored,
     /// A token count beyond [`super::util::MAX_TOKEN_COUNT`] (e.g. an
@@ -226,7 +320,7 @@ fn parse_gen_metadata(
     row: usize,
 ) -> Option<UsageEvent> {
     match decode_gen_row(blob, ctx, seen_response_ids, gen_idx, row) {
-        GenRow::Event(e) => Some(e),
+        GenRow::Event(e, _) => Some(e),
         GenRow::Ignored | GenRow::Implausible => None,
     }
 }
@@ -288,12 +382,13 @@ fn decode_gen_row(
         return GenRow::Ignored;
     }
 
-    // Layouts 1–2, then layout 3 (steps table), then the session fallback.
-    let ts_ms = message_field(chat_model, 9)
+    // Layouts 1–2, then layout 3 (steps table); else neighbouring rows
+    // (`date_from_neighbours`), then the session fallback.
+    let own_ts = message_field(chat_model, 9)
         .and_then(|g9| generation_timestamp_ms_at(g9, ctx.session_anchor, ctx.now_ms))
         .or_else(|| response_id.and_then(|id| ctx.step_timestamps.by_response_id.get(id).copied()))
-        .or_else(|| gen_idx.and_then(|i| ctx.step_timestamps.by_gen_idx.get(&i).copied()))
-        .unwrap_or(ctx.session_timestamp);
+        .or_else(|| gen_idx.and_then(|i| ctx.step_timestamps.by_gen_idx.get(&i).copied()));
+    let ts_ms = own_ts.unwrap_or(ctx.session_timestamp);
 
     let response_model = non_empty_string_field(chat_model, 19);
     let model_raw = response_model
@@ -310,15 +405,18 @@ fn decode_gen_row(
         (None, None) => format!("{}:row{row}", ctx.session_id),
     };
 
-    GenRow::Event(UsageEvent {
-        source: SourceKind::Antigravity,
-        dedup_key,
-        ts_ms,
-        model,
-        session_id: Some(ctx.session_id.to_string()),
-        cwd: ctx.cwd.map(str::to_string),
-        tokens,
-    })
+    GenRow::Event(
+        UsageEvent {
+            source: SourceKind::Antigravity,
+            dedup_key,
+            ts_ms,
+            model,
+            session_id: Some(ctx.session_id.to_string()),
+            cwd: ctx.cwd.map(str::to_string),
+            tokens,
+        },
+        own_ts.is_some(),
+    )
 }
 
 // ---------------------------------------------------------------------------

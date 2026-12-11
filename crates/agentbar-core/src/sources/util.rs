@@ -88,6 +88,17 @@ pub(crate) fn mtime_ms(path: &Path) -> i64 {
         .unwrap_or(0)
 }
 
+/// File birth (creation) time as unix ms, falling back to the mtime where
+/// the platform or filesystem doesn't record it. Unlike the mtime, it does
+/// not move when a file is rewritten in place. Only a last-resort timestamp.
+pub(crate) fn birth_ms(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.created())
+        .ok()
+        .map(|t| chrono::DateTime::<chrono::Utc>::from(t).timestamp_millis())
+        .unwrap_or_else(|| mtime_ms(path))
+}
+
 /// Largest token count accepted for a single counter of a single record.
 ///
 /// 10^12 tokens is far beyond any real call or session (the largest context
