@@ -86,6 +86,17 @@ impl Store {
         Ok(n as u64)
     }
 
+    /// Months with at least one row this machine owns, oldest first: the
+    /// months that should have a snapshot in this machine's folder.
+    pub fn owned_months(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT DISTINCT {MONTH_OF_TS} AS month FROM usage_event
+             WHERE origin_machine = ?1 ORDER BY month"
+        ))?;
+        let rows = stmt.query_map([&self.machine_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Forget that `month` is dirty (after its snapshot was written).
     pub fn clear_dirty_month(&self, month: &str) -> Result<()> {
         self.conn

@@ -54,6 +54,11 @@ pub trait ArchiveSink: Send + Sync {
     /// Store the content of the local file `src` as `key`, replacing any
     /// previous object atomically.
     fn put_atomic(&self, key: &str, src: &Path) -> Result<()>;
+
+    /// Remove object `key` (whether its content is local or not). A missing
+    /// key is not an error. A machine only ever deletes keys in its own
+    /// folder.
+    fn delete(&self, key: &str) -> Result<()>;
 }
 
 /// The iCloud placeholder name of `name`: `.<name>.icloud`.
@@ -225,6 +230,25 @@ impl ArchiveSink for FolderSink {
             io_err(&path, e)
         })
     }
+
+    fn delete(&self, key: &str) -> Result<()> {
+        self.ensure_available()?;
+        let path = self.path(key)?;
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let placeholder = path.with_file_name(placeholder_name(&name));
+        for p in [&path, &placeholder] {
+            match fs::remove_file(p) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(io_err(p, e)),
+            }
+        }
+        // Drop the folder once it is empty (best effort: never the root).
+        if let Some(dir) = path.parent().filter(|d| *d != self.root) {
+            let _ = fs::remove_dir(dir);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -294,6 +318,29 @@ mod tests {
         assert!(matches!(
             sink.get("machines/m1/missing.sqlite", &out),
             Err(ArchiveError::NotFound(_))
+        ));
+    }
+
+    #[test]
+    fn delete_removes_files_placeholders_and_the_empty_folder() {
+        let (dir, sink) = sink();
+        sink.put_atomic("machines/m1/a.sqlite", &src(&dir, "a"))
+            .unwrap();
+        sink.put_atomic("machines/m1/machine.json", &src(&dir, "{}"))
+            .unwrap();
+        let m = sink.root().join("machines/m1");
+        fs::write(m.join(".b.sqlite.icloud"), "plist").unwrap();
+        sink.delete("machines/m1/a.sqlite").unwrap();
+        sink.delete("machines/m1/b.sqlite").unwrap();
+        sink.delete("machines/m1/missing.sqlite").unwrap();
+        let keys: Vec<_> = sink.list("").unwrap().into_iter().map(|o| o.key).collect();
+        assert_eq!(keys, ["machines/m1/machine.json"]);
+        sink.delete("machines/m1/machine.json").unwrap();
+        assert!(!m.exists());
+        assert!(sink.root().join("machines").is_dir());
+        assert!(matches!(
+            sink.delete("../escape"),
+            Err(ArchiveError::Format(_))
         ));
     }
 

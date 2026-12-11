@@ -173,6 +173,7 @@ trait ArchiveSink: Send + Sync {
     fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>>;     // key, size, modified, etag, local
     fn get(&self, key: &str, dest: &Path) -> Result<GetOutcome>;  // Downloaded | NotLocal (iCloud placeholder); missing = NotFound
     fn put_atomic(&self, key: &str, src: &Path) -> Result<()>;    // readers never see a partial file
+    fn delete(&self, key: &str) -> Result<()>;                    // missing is fine; only ever in the machine's own folder
 }
 ```
 
@@ -198,8 +199,10 @@ AgentBar/
 
 **Push.** After an ingest that changed rows (debounced to at most every 15 minutes), on quit, and on "Back up now". Only months with changes are rewritten (`archive_dirty_month` table). A machine exports only the rows it owns (`origin_machine = self`), never rows owned by another machine.
 - Months are UTC (`strftime('%Y-%m', ts_utc / 1000, 'unixepoch')`). SQLite triggers on `usage_event` mark a month dirty whenever a row this machine owns (before or after the change) is inserted, deleted, or has an archived column changed. Repricing and `origin_file` changes don't dirty anything. Migration v4 marks every month that has owned rows, so the first push exports all history.
-- A push holds the ingest lock from the first export to the last upload, so no row changes between a month's export and clearing its mark. A month stays dirty if its upload fails. A dirty month that has no owned rows and never had a snapshot gets no file; one that had a snapshot is rewritten (empty if needed).
-- Each push also writes `archive.json` if it is missing (and refuses a newer `format`) and rewrites `machine.json`.
+- A push holds the ingest lock from the first export to the last upload, so no row changes between a month's export and clearing its mark. A month stays dirty if its upload fails.
+- A machine's folder holds a snapshot exactly for the months it owns rows in. A dirty month with no owned rows gets no file, and its old snapshot, if any, is deleted (every row was handed to another machine, which already has it in its own snapshot). Snapshots of months without owned rows that an earlier version left empty are deleted on the next push. A machine only ever deletes files in its own folder.
+- Each push also writes `archive.json` if it is missing (and refuses a newer `format`) and rewrites `machine.json`, but only once the machine has a snapshot: a Mac without history of its own (nothing ingested yet, restore-only, or every row owned by a machine with a smaller id) writes nothing and has no folder. A machine whose last snapshot goes deletes its `machine.json` too. The push still counts as a successful backup.
+- Readers (status, probe, the restore offer, Settings' list of Macs, `agentbar archive status`) only count machine folders with at least one snapshot, so a folder that only has a `machine.json` (written by earlier versions) is ignored. The probe, which reads every snapshot's row count anyway, also leaves out another machine whose snapshots are all local and all empty.
 
 **Pull.** At launch, hourly, and when the destination changes on disk: for every other machine's folder, import snapshot files whose size or modified time differ from `archive_file`. Rows go through the normal store merge (§4 upsert rules) with the snapshot's machine as the claimed owner, so re-importing is harmless.
 - This machine's own current folder is skipped, because its rows originate here.

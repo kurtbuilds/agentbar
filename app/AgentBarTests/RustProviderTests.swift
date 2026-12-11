@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import AgentBar
 
@@ -66,7 +67,9 @@ import Testing
         try await provider.backUpNow()
         let after = try await provider.archiveStatus()
         #expect(after.lastPush != nil)
-        #expect(after.machines.count == 1 && after.machines[0].isThisMac)
+        // Nothing to back up yet: the backup succeeds but this Mac isn't listed (no history).
+        #expect(after.machines.isEmpty && !after.hasExistingArchive)
+        #expect(try await provider.probeArchiveDestination(.iCloudDrive).existing == nil)
         try await provider.setArchiveDestination(.thisMacOnly)
         #expect(try await provider.archiveStatus().availability == .notApplicable)
         await #expect(throws: ArchiveError.noArchive) { try await provider.backUpNow() }
@@ -85,7 +88,7 @@ import Testing
         let status = try await reopened.archiveStatus()
         #expect(status.destination == .folder(path: picked.path))
         #expect(status.location?.hasPrefix(picked.path) == true)
-        #expect(status.machines.count == 1 && status.machines[0].isThisMac)
+        #expect(status.lastPush != nil && status.machines.isEmpty)
 
         // A folder that can't be written: nothing changes.
         let file = dir.appending(path: "a-file")
@@ -99,6 +102,45 @@ import Testing
         #expect(try await reopened.backUpInBackground() == nil)
         let again = try RustUsageProvider(paths: .relocated(to: dir), timeZone: .current)
         #expect(try await again.archiveStatus().destination == .thisMacOnly)
+    }
+
+    /// Writes `machines/<id>/machine.json` and, for each month, a snapshot declaring `rows` rows.
+    private func writeMachine(_ id: String, name: String, months: [String], rows: Int = 3) throws {
+        let folder = try #require(provider.archiveRoot(.iCloudDrive)).appending(path: "machines/\(id)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let manifest = #"{"format": 1, "machine_id": "\#(id)", "name": "\#(name)", "first_push_ms": null, "last_push_ms": null}"#
+        try Data(manifest.utf8).write(to: folder.appending(path: "machine.json"))
+        for month in months {
+            var db: OpaquePointer?
+            #expect(sqlite3_open(folder.appending(path: "events-\(month).sqlite").path, &db) == SQLITE_OK)
+            let sql = """
+                CREATE TABLE snapshot_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                INSERT INTO snapshot_meta VALUES ('format', '1'), ('machine_id', '\(id)'),
+                    ('month', '\(month)'), ('exported_ms', '0'), ('rows', '\(rows)');
+                """
+            #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+            sqlite3_close(db)
+        }
+    }
+
+    @Test func onlyMachinesWithHistoryAreListedOrOffered() async throws {
+        defer { cleanUp() }
+        // A Mac that has backed up history; one that only wrote machine.json (earlier versions did
+        // that on every push); one whose only snapshot is empty.
+        try writeMachine("aaaa", name: "Mac mini", months: ["2026-05", "2026-06"])
+        try writeMachine("bbbb", name: "Restore-only Mac", months: [])
+        try writeMachine("cccc", name: "Handed-off Mac", months: ["2026-04"], rows: 0)
+
+        let probe = try await provider.probeArchiveDestination(.iCloudDrive)
+        let existing = try #require(probe.existing)
+        #expect(existing.machines.map(\.name) == ["Mac mini"])
+        #expect(existing.events == 6)
+        #expect(existing.summary.hasPrefix("1 Mac, since "))
+
+        // Settings lists every Mac with a snapshot (it doesn't open them), never an empty folder.
+        let status = try await provider.archiveStatus()
+        #expect(status.machines.map(\.name) == ["Mac mini", "Handed-off Mac"])
+        #expect(status.hasExistingArchive)
     }
 
     @Test func destinationKeysRoundTrip() {
