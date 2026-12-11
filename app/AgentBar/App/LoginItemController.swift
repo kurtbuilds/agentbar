@@ -22,11 +22,12 @@ final class LoginItemController {
     init(registersOnFirstLaunch: Bool? = nil) {
         status = SMAppService.mainApp.status
         #if DEBUG
-        self.registersOnFirstLaunch = registersOnFirstLaunch
-            ?? UserDefaults.standard.bool(forKey: "AgentBarRegisterLoginItem")
+        let allowed = registersOnFirstLaunch ?? UserDefaults.standard.bool(forKey: "AgentBarRegisterLoginItem")
         #else
-        self.registersOnFirstLaunch = registersOnFirstLaunch ?? true
+        let allowed = registersOnFirstLaunch ?? true
         #endif
+        // A development run on a relocated data directory never becomes a login item.
+        self.registersOnFirstLaunch = allowed && !AppPaths.current.isRelocated
     }
 
     /// On, or registered but waiting for the user's approval.
