@@ -17,7 +17,10 @@ pub mod query;
 pub mod store;
 pub mod time;
 
-pub use ingest::{DetectedSource, Engine, IngestError, IngestReport};
+pub use ingest::{
+    DetectedSource, Engine, IngestError, IngestIssue, IngestIssueKind, IngestReport,
+    SourceIngestReport,
+};
 pub use model::{SourceKind, TokenBreakdown, UsageEvent};
 pub use parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
 pub use pricing::Pricing;
@@ -25,5 +28,5 @@ pub use query::{
     Amount, DateRange, DayPoint, Filter, Gauge, GaugeMode, HeatCell, Metric, ProjectRow,
     SourceAmount, Summary, WeekPoint, WeekdayPoint,
 };
-pub use store::{Store, StoreError};
+pub use store::{Queries, Reader, Store, StoreError};
 pub use time::DayBoundary;

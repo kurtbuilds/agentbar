@@ -1,22 +1,38 @@
 //! Incremental ingest (SPEC.md §4 "Incremental ingest").
 //!
-//! The [`Engine`] walks every *enabled* source's roots, decides per file
-//! whether it must be parsed (and from where) using the `file_cursor` table,
-//! resolves projects, and stores events. Parsers stay pure: they never touch
-//! the database.
+//! The [`Engine`] is the **writer**: it walks every *enabled* source's roots,
+//! decides per file whether it must be parsed (and from where) using the
+//! `file_cursor` table, resolves projects, and stores and prices events. It
+//! also owns settings, source management and the active price table. Parsers
+//! stay pure: they never touch the database.
 //!
-//! Only one ingest runs at a time across processes (CLI and app share the DB):
-//! an advisory lock on `<db path>.lock` is held for the duration of a run.
+//! Queries do not go through the engine: [`Engine::reader`] hands out a
+//! [`Reader`] with its own connections, so UI queries never wait behind an
+//! ingest.
+//!
+//! Only one writer operation (ingest, rebuild, delete, price change) runs at
+//! a time across processes (CLI and app share the DB): an advisory lock on
+//! `<db path>.lock` is held for its duration. [`Engine::try_ingest`] returns
+//! [`IngestError::Busy`] instead of waiting for it.
 
 use crate::model::SourceKind;
 use crate::parser::{Env, FileKind, ParseError, Resume, SourceParser};
 use crate::pricing::Pricing;
-use crate::store::{EventRecord, FileCursor, Store, StoreError};
+use crate::store::{EventRecord, FileCursor, Reader, Store, StoreError};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Earliest accepted event time: 2015-01-01T00:00:00Z. Nothing this crate
+/// parses predates it; anything earlier is a parse error.
+pub const MIN_EVENT_TS_MS: i64 = 1_420_070_400_000;
+
+/// How far in the future an event may be (clock skew between machines).
+pub const MAX_EVENT_FUTURE_MS: i64 = 2 * 86_400_000;
 
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
@@ -28,6 +44,34 @@ pub enum IngestError {
         #[source]
         source: std::io::Error,
     },
+    /// Another ingest (in this or another process) holds the lock; returned
+    /// only by the non-blocking entry points such as [`Engine::try_ingest`].
+    #[error("an ingest is already in progress")]
+    Busy,
+}
+
+/// What went wrong with one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IngestIssueKind {
+    /// The file could not be stat'ed or read; it is retried on the next run.
+    Io,
+    /// The parser rejected the whole file; it is not retried until it changes.
+    Format,
+}
+
+/// A non-fatal per-file problem, reported in [`SourceIngestReport::errors`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestIssue {
+    pub path: PathBuf,
+    pub source: SourceKind,
+    pub kind: IngestIssueKind,
+    pub message: String,
+}
+
+impl std::fmt::Display for IngestIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
 }
 
 /// Per-source outcome of one ingest run.
@@ -46,11 +90,15 @@ pub struct SourceIngestReport {
     pub files_vanished: u64,
     /// Event rows inserted or changed.
     pub events_upserted: u64,
-    /// Records the parsers could not interpret ([`crate::ParseOutput::skipped`]).
+    /// Records not stored: those the parsers could not interpret
+    /// ([`crate::ParseOutput::skipped`]) plus events with an invalid
+    /// timestamp (also counted in `invalid_timestamps`).
     pub records_skipped: u64,
-    /// Non-fatal per-file errors (the file is retried on the next run if it
-    /// was an I/O error).
-    pub errors: Vec<String>,
+    /// Events rejected because `ts_ms` was before [`MIN_EVENT_TS_MS`] or more
+    /// than [`MAX_EVENT_FUTURE_MS`] in the future.
+    pub invalid_timestamps: u64,
+    /// Non-fatal per-file errors.
+    pub errors: Vec<IngestIssue>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -58,7 +106,9 @@ pub struct IngestReport {
     /// One entry per *enabled* source that has a registered parser, in
     /// [`SourceKind`] order. Disabled sources are not scanned at all.
     pub sources: Vec<SourceIngestReport>,
-    /// Events whose `cost_usd` was (re)computed after this run.
+    /// Events whose `cost_usd` was (re)computed by the pricing pass after
+    /// the run (rows are normally priced as they are committed, so this is
+    /// usually 0).
     pub events_repriced: u64,
     pub started_ms: i64,
     pub finished_ms: i64,
@@ -69,10 +119,8 @@ impl IngestReport {
         self.sources.iter().map(|s| s.events_upserted).sum()
     }
 
-    pub fn errors(&self) -> impl Iterator<Item = &str> {
-        self.sources
-            .iter()
-            .flat_map(|s| s.errors.iter().map(String::as_str))
+    pub fn errors(&self) -> impl Iterator<Item = &IngestIssue> {
+        self.sources.iter().flat_map(|s| s.errors.iter())
     }
 }
 
@@ -109,18 +157,28 @@ impl DetectedSource {
     }
 }
 
+/// The in-memory copy of the active price table.
+struct ActivePricing {
+    /// `meta.price_version` when `pricing` was loaded from the database.
+    loaded_meta: Option<i64>,
+    pricing: Arc<Pricing>,
+}
+
+/// The ingest **writer** (see the module docs). `Send` but not `Sync`: it
+/// owns the writer connection. Share it across threads behind a `Mutex`, and
+/// use [`Engine::reader`] for queries.
 pub struct Engine {
     store: Store,
     parsers: Vec<Box<dyn SourceParser>>,
     env: Env,
-    pricing: Pricing,
+    pricing: Mutex<ActivePricing>,
 }
 
 impl std::fmt::Debug for Engine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Engine")
             .field("store", &self.store)
-            .field("pricing", &self.pricing)
+            .field("pricing", &self.pricing())
             .field(
                 "parsers",
                 &self.parsers.iter().map(|p| p.kind()).collect::<Vec<_>>(),
@@ -134,6 +192,12 @@ pub(crate) fn now_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+/// Whether an event timestamp is plausible at `now_ms` (see
+/// [`MIN_EVENT_TS_MS`], [`MAX_EVENT_FUTURE_MS`]).
+pub fn valid_event_ts(ts_ms: i64, now_ms: i64) -> bool {
+    (MIN_EVENT_TS_MS..=now_ms.saturating_add(MAX_EVENT_FUTURE_MS)).contains(&ts_ms)
 }
 
 /// Stat snapshot of a file taken just before parsing.
@@ -151,6 +215,35 @@ fn stat(path: &Path) -> std::io::Result<FileStat> {
         mtime_ns: m.mtime() * 1_000_000_000 + m.mtime_nsec(),
         inode: m.ino(),
     })
+}
+
+/// Bytes hashed at each end of the consumed prefix by [`prefix_fingerprint`].
+const FINGERPRINT_WINDOW: u64 = 64;
+
+/// Fingerprint of the first `offset` bytes of `path`: the offset itself plus
+/// up to 64 bytes at the start of the file and the 64 bytes just before
+/// `offset`. Cheap (two small reads) and enough to tell that an AppendOnly
+/// file was truncated and rewritten in place, even if it regrew past its
+/// old size.
+fn prefix_fingerprint(path: &Path, offset: u64) -> std::io::Result<i64> {
+    let mut f = File::open(path)?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for b in bytes {
+            hash ^= u64::from(*b);
+            hash = hash.wrapping_mul(0x100_0000_01b3);
+        }
+    };
+    feed(&offset.to_le_bytes());
+    let mut buf = vec![0u8; offset.min(FINGERPRINT_WINDOW) as usize];
+    f.read_exact(&mut buf)?;
+    feed(&buf);
+    let tail = offset.saturating_sub(FINGERPRINT_WINDOW);
+    f.seek(SeekFrom::Start(tail))?;
+    buf.resize((offset - tail) as usize, 0);
+    f.read_exact(&mut buf)?;
+    feed(&buf);
+    Ok((hash >> 1) as i64)
 }
 
 /// What to do with one file.
@@ -188,6 +281,7 @@ fn plan(
             if unchanged {
                 Plan::Skip
             } else if same_inode && st.size > c.size && st.size >= c.byte_offset {
+                // The caller still checks `prefix_hash` before resuming.
                 Plan::Resume(Resume {
                     byte_offset: c.byte_offset,
                     state: c.state.clone(),
@@ -210,12 +304,18 @@ fn plan(
 /// ancestor (including itself) that contains `.git` (a directory, or a file
 /// for worktrees/submodules). A cwd outside any repo — or one that no longer
 /// exists — is its own project.
-pub fn resolve_project(cwd: &str) -> String {
+///
+/// The search stops *below* `home`: `$HOME` itself is never a project root
+/// (a dotfiles repo at `~/.git` would otherwise claim every directory under
+/// home that is not in another repo). Pass an empty `home` to disable.
+pub fn resolve_project(cwd: &str, home: &Path) -> String {
     let p = Path::new(cwd);
     if !p.is_dir() {
         return cwd.to_string();
     }
+    let in_home = !home.as_os_str().is_empty() && p.starts_with(home);
     p.ancestors()
+        .take_while(|a| !in_home || (a.starts_with(home) && *a != home))
         .find(|a| a.join(".git").symlink_metadata().is_ok())
         .map(|a| a.to_string_lossy().into_owned())
         .unwrap_or_else(|| cwd.to_string())
@@ -227,7 +327,7 @@ struct IngestLock {
 }
 
 impl IngestLock {
-    fn acquire(db_path: Option<&Path>) -> Result<IngestLock, IngestError> {
+    fn acquire(db_path: Option<&Path>, wait: bool) -> Result<IngestLock, IngestError> {
         let Some(db) = db_path else {
             return Ok(IngestLock { _file: None });
         };
@@ -244,38 +344,101 @@ impl IngestLock {
             .write(true)
             .open(&path)
             .map_err(err)?;
-        file.lock().map_err(err)?;
+        if wait {
+            file.lock().map_err(err)?;
+        } else {
+            match file.try_lock() {
+                Ok(()) => {}
+                Err(TryLockError::WouldBlock) => return Err(IngestError::Busy),
+                Err(TryLockError::Error(e)) => return Err(err(e)),
+            }
+        }
         Ok(IngestLock { _file: Some(file) })
     }
 }
 
+/// Which sources a run covers and how.
+#[derive(Debug, Clone, Copy)]
+struct RunScope {
+    /// Forget cursors first (full re-parse).
+    full: bool,
+    /// Only this source (still only if enabled).
+    only: Option<SourceKind>,
+}
+
 impl Engine {
-    pub fn new(store: Store, parsers: Vec<Box<dyn SourceParser>>, env: Env) -> Engine {
-        Engine {
+    /// Build the engine on `store`. Prices come from the database's active
+    /// price table, which is seeded with the bundled snapshot on first use.
+    pub fn new(
+        store: Store,
+        parsers: Vec<Box<dyn SourceParser>>,
+        env: Env,
+    ) -> Result<Engine, StoreError> {
+        let pricing = store.active_pricing_or_seed(Pricing::bundled)?;
+        let loaded_meta = store.active_price_version()?;
+        Ok(Engine {
             store,
             parsers,
             env,
-            pricing: Pricing::bundled(),
+            pricing: Mutex::new(ActivePricing {
+                loaded_meta,
+                pricing: Arc::new(pricing),
+            }),
+        })
+    }
+
+    /// A new query handle on this engine's database; see [`Reader`].
+    pub fn reader(&self) -> Result<Reader, StoreError> {
+        self.store.reader()
+    }
+
+    fn active(&self) -> std::sync::MutexGuard<'_, ActivePricing> {
+        self.pricing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The price table in use (the database's active table as of the last
+    /// sync).
+    pub fn pricing(&self) -> Arc<Pricing> {
+        self.active().pricing.clone()
+    }
+
+    /// Reload the active price table if another process replaced it.
+    fn sync_pricing(&self) -> Result<Arc<Pricing>, StoreError> {
+        let meta = self.store.active_price_version()?;
+        let mut active = self.active();
+        if meta.is_some() && meta != active.loaded_meta {
+            if let Some(p) = self.store.active_pricing()? {
+                active.pricing = Arc::new(p);
+            }
+            active.loaded_meta = meta;
         }
+        Ok(active.pricing.clone())
     }
 
-    /// Replace the price table (e.g. after a models.dev refresh) and
-    /// recompute stored costs that were priced with a different table.
-    pub fn set_pricing(&mut self, pricing: Pricing) -> Result<u64, StoreError> {
-        self.pricing = pricing;
-        self.reprice()
+    /// Make `pricing` the active table for every process sharing the
+    /// database (e.g. after a models.dev refresh) and recompute stored costs
+    /// priced with a different table. Waits for a running ingest.
+    pub fn set_pricing(&self, pricing: Pricing) -> Result<u64, IngestError> {
+        let _lock = self.lock(true)?;
+        self.store.set_active_pricing(&pricing)?;
+        let meta = self.store.active_price_version()?;
+        let pricing = Arc::new(pricing);
+        *self.active() = ActivePricing {
+            loaded_meta: meta,
+            pricing: pricing.clone(),
+        };
+        Ok(self.store.reprice(&pricing)?)
     }
 
-    pub fn pricing(&self) -> &Pricing {
-        &self.pricing
-    }
-
-    /// Price every event not yet priced with the current table. Cheap when
+    /// Price every event not yet priced with the active table. Cheap when
     /// nothing changed; [`Engine::ingest`] calls it after each run.
     pub fn reprice(&self) -> Result<u64, StoreError> {
-        self.store.reprice(&self.pricing)
+        let pricing = self.sync_pricing()?;
+        self.store.reprice(&pricing)
     }
 
+    /// The writer's store, for settings and source management. Queries
+    /// should use [`Engine::reader`].
     pub fn store(&self) -> &Store {
         &self.store
     }
@@ -284,16 +447,65 @@ impl Engine {
         &self.env
     }
 
-    /// Incremental ingest of every enabled source. Idempotent.
+    fn lock(&self, wait: bool) -> Result<IngestLock, IngestError> {
+        IngestLock::acquire(self.store.path(), wait)
+    }
+
+    /// Incremental ingest of every enabled source. Idempotent. Waits if
+    /// another ingest holds the lock; see [`Engine::try_ingest`].
     pub fn ingest(&self) -> Result<IngestReport, IngestError> {
-        self.run(false)
+        let _lock = self.lock(true)?;
+        self.run(RunScope {
+            full: false,
+            only: None,
+        })
+    }
+
+    /// Like [`Engine::ingest`], but returns [`IngestError::Busy`] at once if
+    /// another ingest (this process or another) is running, so a CLI can say
+    /// "ingest in progress" instead of hanging.
+    pub fn try_ingest(&self) -> Result<IngestReport, IngestError> {
+        let _lock = self.lock(false)?;
+        self.run(RunScope {
+            full: false,
+            only: None,
+        })
     }
 
     /// Forget all file cursors of enabled sources and re-parse everything.
-    /// Stored events are kept (including those whose logs are gone); re-parsed
-    /// events merge with them.
+    /// Stored events are kept (including those whose logs are gone);
+    /// re-parsed events combine with them by the store's merge rules (a
+    /// newer parser version replaces, the same version merges).
+    ///
+    /// This cannot remove rows: if a parser changes its **dedup key format**,
+    /// old rows would survive next to the re-keyed ones and double-count.
+    /// Use [`Engine::rebuild_source`] for that.
     pub fn ingest_full(&self) -> Result<IngestReport, IngestError> {
-        self.run(true)
+        let _lock = self.lock(true)?;
+        self.run(RunScope {
+            full: true,
+            only: None,
+        })
+    }
+
+    /// Delete every stored event and cursor of `kind`, then re-ingest it from
+    /// the logs currently on disk (if the source is enabled). The escape
+    /// hatch for dedup-key format changes (see [`crate::SourceParser`]).
+    /// Events whose logs are gone are lost.
+    pub fn rebuild_source(&self, kind: SourceKind) -> Result<IngestReport, IngestError> {
+        let _lock = self.lock(true)?;
+        self.store.delete_source_data(kind)?;
+        self.run(RunScope {
+            full: true,
+            only: Some(kind),
+        })
+    }
+
+    /// Delete every stored event and file cursor of `kind` (SPEC §9.5),
+    /// holding the ingest lock so a concurrent ingest cannot interleave.
+    pub fn delete_source_data(&self, kind: SourceKind) -> Result<u64, IngestError> {
+        let _lock = self.lock(true)?;
+        Ok(self.store.delete_source_data(kind)?)
     }
 
     fn kinds(&self) -> Vec<SourceKind> {
@@ -317,20 +529,25 @@ impl Engine {
             .collect()
     }
 
-    fn run(&self, full: bool) -> Result<IngestReport, IngestError> {
-        let _lock = IngestLock::acquire(self.store.path())?;
+    /// One run; the caller holds the ingest lock.
+    fn run(&self, scope: RunScope) -> Result<IngestReport, IngestError> {
         let started_ms = now_ms();
+        let pricing = self.sync_pricing()?;
         let enabled = self.store.enabled_sources()?;
-        let mut projects: HashMap<String, Option<String>> = HashMap::new();
+        let mut ctx = FileCtx {
+            pricing: &pricing,
+            projects: HashMap::new(),
+            now_ms: started_ms,
+        };
         let mut report = IngestReport {
             started_ms,
             ..Default::default()
         };
         for kind in self.kinds() {
-            if !enabled.contains(&kind) {
+            if !enabled.contains(&kind) || scope.only.is_some_and(|k| k != kind) {
                 continue;
             }
-            if full {
+            if scope.full {
                 self.store.clear_cursors(kind)?;
             }
             let mut sr = SourceIngestReport {
@@ -348,7 +565,7 @@ impl Engine {
                             continue;
                         }
                         sr.files_seen += 1;
-                        self.ingest_file(parser.as_ref(), &file, key, &mut projects, &mut sr)?;
+                        self.ingest_file(parser.as_ref(), &file, key, &mut ctx, &mut sr)?;
                     }
                     sr.roots_found.push(root);
                 }
@@ -364,7 +581,7 @@ impl Engine {
             }
             report.sources.push(sr);
         }
-        report.events_repriced = self.reprice()?;
+        report.events_repriced = self.store.reprice(&pricing)?;
         report.finished_ms = now_ms();
         self.store
             .set_meta("last_ingest", &report.finished_ms.to_string())?;
@@ -376,13 +593,19 @@ impl Engine {
         parser: &dyn SourceParser,
         file: &Path,
         key: String,
-        projects: &mut HashMap<String, Option<String>>,
+        ctx: &mut FileCtx<'_>,
         sr: &mut SourceIngestReport,
     ) -> Result<(), IngestError> {
+        let issue = |kind, message: String| IngestIssue {
+            path: file.to_path_buf(),
+            source: parser.kind(),
+            kind,
+            message,
+        };
         let st = match stat(file) {
             Ok(st) => st,
             Err(e) => {
-                sr.errors.push(format!("{}: {e}", file.display()));
+                sr.errors.push(issue(IngestIssueKind::Io, e.to_string()));
                 return Ok(());
             }
         };
@@ -404,7 +627,13 @@ impl Engine {
                 return Ok(());
             }
             Plan::Full => None,
-            Plan::Resume(r) => Some(r),
+            Plan::Resume(r) => {
+                // Resume only if the consumed prefix is still the same bytes
+                // (a file truncated and regrown in place keeps its inode).
+                let expected = cursor.as_ref().and_then(|c| c.prefix_hash);
+                let actual = prefix_fingerprint(file, r.byte_offset).ok();
+                (expected.is_some() && expected == actual).then_some(r)
+            }
         };
         sr.files_parsed += 1;
         let mut new_cursor = FileCursor {
@@ -417,6 +646,7 @@ impl Engine {
             parser_version: version,
             state: Vec::new(),
             companion_mtime_ns,
+            prefix_hash: None,
         };
         match parser.parse(file, resume.as_ref()) {
             Ok(out) => {
@@ -424,29 +654,39 @@ impl Engine {
                 if kind == FileKind::AppendOnly {
                     new_cursor.byte_offset = out.resume.byte_offset;
                     new_cursor.state = out.resume.state;
+                    new_cursor.prefix_hash = prefix_fingerprint(file, new_cursor.byte_offset).ok();
                 }
-                let records: Vec<EventRecord> = out
-                    .events
-                    .into_iter()
-                    .filter(|e| e.source == parser.kind())
-                    .map(|event| {
-                        let project = event.cwd.as_ref().and_then(|cwd| {
-                            projects
-                                .entry(cwd.clone())
-                                .or_insert_with(|| Some(resolve_project(cwd)))
-                                .clone()
-                        });
-                        EventRecord { event, project }
-                    })
-                    .collect();
-                sr.events_upserted += self.store.commit_file(&records, &new_cursor)?;
+                let mut records = Vec::with_capacity(out.events.len());
+                for event in out.events {
+                    if event.source != parser.kind() {
+                        continue;
+                    }
+                    if !valid_event_ts(event.ts_ms, ctx.now_ms) {
+                        sr.records_skipped += 1;
+                        sr.invalid_timestamps += 1;
+                        continue;
+                    }
+                    let project = event
+                        .cwd
+                        .as_ref()
+                        .map(|cwd| ctx.project(cwd, &self.env.home));
+                    records.push(EventRecord {
+                        event,
+                        project,
+                        parser_version: version,
+                    });
+                }
+                sr.events_upserted += self.store.commit_file(&records, &new_cursor, ctx.pricing)?;
             }
             Err(e @ ParseError::Format { .. }) => {
                 // Remember the file so it is not retried until it changes.
-                sr.errors.push(e.to_string());
-                self.store.commit_file(&[], &new_cursor)?;
+                sr.errors
+                    .push(issue(IngestIssueKind::Format, e.to_string()));
+                self.store.commit_file(&[], &new_cursor, ctx.pricing)?;
             }
-            Err(e @ ParseError::Io { .. }) => sr.errors.push(e.to_string()),
+            Err(e @ ParseError::Io { .. }) => {
+                sr.errors.push(issue(IngestIssueKind::Io, e.to_string()));
+            }
         }
         Ok(())
     }
@@ -496,6 +736,23 @@ impl Engine {
             });
         }
         Ok(out)
+    }
+}
+
+/// Per-run state shared by every file.
+struct FileCtx<'a> {
+    pricing: &'a Pricing,
+    /// cwd → project cache.
+    projects: HashMap<String, String>,
+    now_ms: i64,
+}
+
+impl FileCtx<'_> {
+    fn project(&mut self, cwd: &str, home: &Path) -> String {
+        self.projects
+            .entry(cwd.to_string())
+            .or_insert_with(|| resolve_project(cwd, home))
+            .clone()
     }
 }
 
