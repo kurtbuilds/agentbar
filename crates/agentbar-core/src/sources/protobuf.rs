@@ -112,33 +112,53 @@ pub fn fields(buf: &[u8]) -> Fields<'_> {
     Fields::new(buf)
 }
 
-/// First varint value of `field`.
-pub fn varint_field(buf: &[u8], field: u64) -> Option<u64> {
-    fields(buf).find_map(|(f, w)| match w {
+// Repeated occurrences of a non-repeated field follow proto3 semantics:
+// scalars (varints, fixed64, strings) take the **last** value on the wire;
+// embedded messages are merged by real decoders, and `message_field` returns
+// the first occurrence (Antigravity never repeats them). `*_values` return
+// every occurrence, for genuinely repeated (unpacked) fields.
+
+/// Every (unpacked) varint value of `field`, in wire order.
+pub fn varint_values(buf: &[u8], field: u64) -> impl Iterator<Item = u64> + '_ {
+    fields(buf).filter_map(move |(f, w)| match w {
         Wire::Varint(v) if f == field => Some(v),
         _ => None,
     })
 }
 
-/// First `fixed64` value of `field`.
-pub fn fixed64_field(buf: &[u8], field: u64) -> Option<u64> {
-    fields(buf).find_map(|(f, w)| match w {
-        Wire::Fixed64(v) if f == field => Some(v),
-        _ => None,
-    })
-}
-
-/// First length-delimited value (sub-message, string or bytes) of `field`.
-pub fn message_field(buf: &[u8], field: u64) -> Option<&[u8]> {
-    fields(buf).find_map(|(f, w)| match w {
+/// Every length-delimited value of `field`, in wire order.
+pub fn len_values(buf: &[u8], field: u64) -> impl Iterator<Item = &[u8]> + '_ {
+    fields(buf).filter_map(move |(f, w)| match w {
         Wire::Len(b) if f == field => Some(b),
         _ => None,
     })
 }
 
-/// First length-delimited value of `field`, if it is valid UTF-8.
+/// Varint value of `field` (the last, if repeated).
+pub fn varint_field(buf: &[u8], field: u64) -> Option<u64> {
+    varint_values(buf, field).last()
+}
+
+/// `fixed64` value of `field` (the last, if repeated).
+pub fn fixed64_field(buf: &[u8], field: u64) -> Option<u64> {
+    fields(buf)
+        .filter_map(|(f, w)| match w {
+            Wire::Fixed64(v) if f == field => Some(v),
+            _ => None,
+        })
+        .last()
+}
+
+/// First length-delimited value (sub-message, string or bytes) of `field`.
+pub fn message_field(buf: &[u8], field: u64) -> Option<&[u8]> {
+    len_values(buf, field).next()
+}
+
+/// String value of `field` (the last, if repeated), if it is valid UTF-8.
 pub fn string_field(buf: &[u8], field: u64) -> Option<&str> {
-    message_field(buf, field).and_then(|b| std::str::from_utf8(b).ok())
+    len_values(buf, field)
+        .last()
+        .and_then(|b| std::str::from_utf8(b).ok())
 }
 
 /// [`string_field`], treating a blank string as absent.
@@ -201,7 +221,9 @@ mod tests {
             e::len_field(3, b"model-x"),
             e::fixed32_field(4, 0xdead_beef),
             e::len_field(5, &inner),
-            e::varint_field(1, 99), // repeated: first wins
+            e::varint_field(1, 99), // repeated scalar: last wins
+            e::len_field(3, b"model-y"),
+            e::len_field(5, &e::varint_field(1, 8)), // repeated message: first
             e::len_field(6, b"   "),
             e::len_field(7, &[0xff, 0xfe]),
         ]
@@ -229,7 +251,7 @@ mod tests {
     fn iterates_all_wire_types() {
         let buf = sample();
         let got: Vec<_> = fields(&buf).collect();
-        assert_eq!(got.len(), 8);
+        assert_eq!(got.len(), 10);
         assert_eq!(got[0], (1, Wire::Varint(150)));
         assert_eq!(got[1], (2, Wire::Fixed64(0x0102_0304_0506_0708)));
         assert_eq!(got[2], (3, Wire::Len(b"model-x")));
@@ -242,9 +264,14 @@ mod tests {
     #[test]
     fn field_helpers() {
         let buf = sample();
-        assert_eq!(varint_field(&buf, 1), Some(150));
+        assert_eq!(varint_field(&buf, 1), Some(99));
+        assert_eq!(varint_values(&buf, 1).collect::<Vec<_>>(), [150, 99]);
         assert_eq!(fixed64_field(&buf, 2), Some(0x0102_0304_0506_0708));
-        assert_eq!(string_field(&buf, 3), Some("model-x"));
+        assert_eq!(string_field(&buf, 3), Some("model-y"));
+        assert_eq!(
+            len_values(&buf, 3).collect::<Vec<_>>(),
+            [&b"model-x"[..], &b"model-y"[..]]
+        );
         let inner = message_field(&buf, 5).unwrap();
         assert_eq!(varint_field(inner, 1), Some(7));
         assert_eq!(string_field(inner, 2), Some("hi"));
@@ -266,10 +293,13 @@ mod tests {
         for cut in 0..buf.len() {
             let prefix = &buf[..cut];
             let n = fields(prefix).count();
-            assert!(n <= 8);
+            assert!(n <= 10);
             // Helpers never return data that wasn't fully present.
             if let Some(s) = message_field(prefix, 3) {
                 assert_eq!(s, b"model-x");
+            }
+            if let Some(s) = string_field(prefix, 3) {
+                assert!(s == "model-x" || s == "model-y");
             }
             let _ = varint_field(prefix, 1);
             let _ = fixed64_field(prefix, 2);

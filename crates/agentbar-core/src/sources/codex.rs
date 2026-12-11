@@ -15,8 +15,8 @@
 //! derived from the thread id and cumulative totals, never from the path.
 
 use super::util::{
-    contains, counts_plausible, dedup_paths, file_name_ends_with, for_each_line, io_err,
-    json_count, mtime_ms, open_at, parse_rfc3339_ms, walk_files,
+    canonical_roots, contains, counts_plausible, env_dir, file_name_ends_with, for_each_line,
+    io_err, json_count, mtime_ms, open_at, parse_rfc3339_ms, walk_files,
 };
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
@@ -40,9 +40,9 @@ impl SourceParser for CodexParser {
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
         let home = env
             .var("CODEX_HOME")
-            .map(PathBuf::from)
+            .map(|d| env_dir(&env.home, d))
             .unwrap_or_else(|| env.home.join(".codex"));
-        dedup_paths(vec![home.join("sessions"), home.join("archived_sessions")])
+        canonical_roots(vec![home.join("sessions"), home.join("archived_sessions")])
     }
 
     fn discover_files(&self, root: &Path) -> Vec<PathBuf> {

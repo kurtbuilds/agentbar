@@ -33,7 +33,7 @@ use super::protobuf::{
     fixed64_field, message_field, non_empty_string_field, string_field, varint_field,
 };
 use super::util::{
-    birth_ms, counts_plausible, dedup_paths, file_name_ends_with, io_err, walk_files,
+    birth_ms, canonical_roots, counts_plausible, env_dir, file_name_ends_with, io_err, walk_files,
 };
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
@@ -56,9 +56,9 @@ impl SourceParser for AntigravityParser {
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
         let gemini = env
             .var("GEMINI_CLI_HOME")
-            .map(PathBuf::from)
+            .map(|d| env_dir(&env.home, d))
             .unwrap_or_else(|| env.home.join(".gemini"));
-        dedup_paths(vec![
+        canonical_roots(vec![
             gemini.join("antigravity-cli/conversations"),
             env.home.join(".gemini/antigravity/conversations"),
         ])

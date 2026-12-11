@@ -13,8 +13,8 @@
 //! global and duplicates are merged with a per-field max.
 
 use super::util::{
-    contains, counts_plausible, dedup_paths, file_name_ends_with, for_each_line, io_err,
-    json_count, mtime_ms, open_at, parse_rfc3339_ms, walk_files,
+    canonical_roots, contains, counts_plausible, env_dir, file_name_ends_with, for_each_line,
+    io_err, json_count, mtime_ms, open_at, parse_rfc3339_ms, walk_files,
 };
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
@@ -42,13 +42,13 @@ impl SourceParser for ClaudeParser {
                 dirs.split(',')
                     .map(str::trim)
                     .filter(|d| !d.is_empty())
-                    .map(|d| PathBuf::from(d).join("projects")),
+                    .map(|d| env_dir(&env.home, d).join("projects")),
             );
         }
         roots.push(env.home.join(".claude/projects"));
         roots.push(env.home.join(".config/claude/projects"));
         roots.extend(desktop_roots(&env.home));
-        dedup_paths(roots)
+        canonical_roots(roots)
     }
 
     fn discover_files(&self, root: &Path) -> Vec<PathBuf> {
@@ -385,13 +385,15 @@ mod tests {
 
     #[test]
     fn roots_honor_env_and_desktop() {
-        let home = tempfile::tempdir().unwrap();
-        let desk = home.path().join(
+        let tmp = tempfile::tempdir().unwrap();
+        // Roots come back canonical (on macOS the temp dir is a symlink).
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        let desk = home.join(
             "Library/Application Support/Claude/local-agent-mode-sessions/acct/org/sess/.claude",
         );
         std::fs::create_dir_all(desk.join("projects")).unwrap();
         let env = Env {
-            home: home.path().to_path_buf(),
+            home: tmp.path().to_path_buf(),
             vars: [("CLAUDE_CONFIG_DIR".to_string(), "/a, /b ,".to_string())].into(),
         };
         let roots = ClaudeParser.roots(&env);
@@ -400,11 +402,37 @@ mod tests {
             vec![
                 PathBuf::from("/a/projects"),
                 PathBuf::from("/b/projects"),
-                home.path().join(".claude/projects"),
-                home.path().join(".config/claude/projects"),
+                home.join(".claude/projects"),
+                home.join(".config/claude/projects"),
                 desk.join("projects"),
             ]
         );
+    }
+
+    #[test]
+    fn config_dir_spelled_like_the_default_is_walked_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude/projects")).unwrap();
+        for dir in [
+            "~/.claude/",
+            "~/.claude",
+            &format!("{}/.claude//", home.display()),
+        ] {
+            let env = Env {
+                home: tmp.path().to_path_buf(),
+                vars: [("CLAUDE_CONFIG_DIR".to_string(), dir.to_string())].into(),
+            };
+            let roots = ClaudeParser.roots(&env);
+            assert_eq!(
+                roots,
+                [
+                    home.join(".claude/projects"),
+                    home.join(".config/claude/projects")
+                ],
+                "CLAUDE_CONFIG_DIR={dir}"
+            );
+        }
     }
 
     #[test]

@@ -132,6 +132,44 @@ pub(crate) fn json_count(v: Option<&Value>) -> Option<u64> {
         })
 }
 
+/// A directory named by an environment variable, with a leading `~`
+/// expanded against `home` (shells expand it, config files and launchd
+/// plists don't).
+pub(crate) fn env_dir(home: &Path, value: &str) -> PathBuf {
+    match value.strip_prefix('~') {
+        Some("") => home.to_path_buf(),
+        Some(rest) if rest.starts_with('/') => home.join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(value),
+    }
+}
+
+/// Canonical form of a root that may not exist yet: the longest existing
+/// ancestor is resolved (symlinks, `.`, `..`), the rest is appended as is.
+/// Redundant separators and trailing slashes disappear either way.
+pub(crate) fn canonical_root(path: &Path) -> PathBuf {
+    let mut rest = Vec::new();
+    let mut cur = path;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(cur) {
+            return rest.iter().rev().fold(c, |acc, name| acc.join(name));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return path.components().collect(),
+        }
+    }
+}
+
+/// [`canonical_root`] every root and drop duplicates, so that e.g.
+/// `CLAUDE_CONFIG_DIR=~/.claude/` or a symlinked home doesn't make a parser
+/// walk (and emit) the same files twice under two spellings.
+pub(crate) fn canonical_roots(roots: Vec<PathBuf>) -> Vec<PathBuf> {
+    dedup_paths(roots.iter().map(|r| canonical_root(r)).collect())
+}
+
 /// Remove duplicate paths while keeping the first occurrence's order.
 pub(crate) fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
@@ -255,6 +293,43 @@ mod tests {
         assert!(counts_plausible(&[0, MAX_TOKEN_COUNT]));
         assert!(!counts_plausible(&[1, MAX_TOKEN_COUNT + 1]));
         assert!(!counts_plausible(&[u64::MAX]));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn roots_are_canonicalized_and_deduped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = std::fs::canonicalize(tmp.path()).unwrap().join("real");
+        std::fs::create_dir_all(real.join(".claude/projects")).unwrap();
+        std::os::unix::fs::symlink(&real, tmp.path().join("link")).unwrap();
+        let roots = canonical_roots(vec![
+            tmp.path().join("link/.claude/projects"),
+            PathBuf::from(format!("{}/.claude//projects/", real.display())),
+            real.join(".claude/./projects"),
+            // Missing leaf under a symlinked, existing parent.
+            tmp.path().join("link/.config/claude/projects"),
+            real.join(".config/claude/projects"),
+        ]);
+        assert_eq!(
+            roots,
+            [
+                real.join(".claude/projects"),
+                real.join(".config/claude/projects")
+            ]
+        );
+        assert_eq!(
+            canonical_root(Path::new("/nonexistent-root/a//b/")),
+            PathBuf::from("/nonexistent-root/a/b")
+        );
+    }
+
+    #[test]
+    fn env_dirs_expand_the_home_tilde() {
+        let home = Path::new("/h");
+        assert_eq!(env_dir(home, "~"), PathBuf::from("/h"));
+        assert_eq!(env_dir(home, "~/.claude/"), PathBuf::from("/h/.claude/"));
+        assert_eq!(env_dir(home, "~other/x"), PathBuf::from("~other/x"));
+        assert_eq!(env_dir(home, "/abs"), PathBuf::from("/abs"));
     }
 
     #[test]
