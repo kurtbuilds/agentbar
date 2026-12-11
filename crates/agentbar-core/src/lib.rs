@@ -7,12 +7,14 @@
 //! - `sources::*` — one parser per provider (Stack B).
 //! - `store`, `ingest`, `pricing`, `aggregate`, `gauge` — engine (Stack A).
 
+pub mod ingest;
 pub mod model;
 pub mod parser;
 pub mod query;
 pub mod store;
 pub mod time;
 
+pub use ingest::{DetectedSource, Engine, IngestError, IngestReport};
 pub use model::{SourceKind, TokenBreakdown, UsageEvent};
 pub use parser::{Env, FileKind, ParseError, ParseOutput, Resume, SourceParser};
 pub use query::{
