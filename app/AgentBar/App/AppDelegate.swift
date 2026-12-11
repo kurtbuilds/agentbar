@@ -29,7 +29,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var minuteTimer: Timer?
 
     override init() {
-        model = AppModel(provider: MockUsageProvider(scenario: .fromEnvironment()))
+        let scenario = MockScenario.fromEnvironment()
+        let iCloud = ICloudDriveCheck.fromEnvironment(fallback: scenario.iCloudCheck)
+        model = AppModel(provider: MockUsageProvider(scenario: scenario, iCloud: iCloud), iCloud: iCloud)
         super.init()
     }
 

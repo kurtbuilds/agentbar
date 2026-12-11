@@ -138,10 +138,24 @@ final class AppModel {
     /// The most recent invalidation, for diagnostics and tests.
     private(set) var lastInvalidation: InvalidationReason?
 
+    // MARK: Archive state (SPEC §4.1, §9.6)
+
+    /// The core's archive status; `nil` until first loaded.
+    private(set) var archive: ArchiveStatus?
+    /// An archive operation in flight, for progress UI.
+    private(set) var archiveActivity: ArchiveActivity?
+    /// The last archive action's failure (switching, backing up, restoring), for Settings.
+    private(set) var archiveActionError: String?
+    /// Whether iCloud Drive is on (re-checked whenever the archive status loads).
+    private(set) var iCloudAvailable: Bool
+    /// `ArchiveNotice.id`s the user dismissed. Persisted; pruned once their condition ends.
+    private(set) var dismissedNotices: Set<String>
+
     enum Keys {
         static let unit = "displayUnit"
         static let range = "usageRange"
         static let weeklyAllHistory = "weeklyAllHistory"
+        static let dismissedNotices = "dismissedArchiveNotices"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -155,12 +169,23 @@ final class AppModel {
     @ObservationIgnored private var confirmedSettings = AppSettings()
     @ObservationIgnored private var pendingSettings: [(id: Int, change: SettingsChange)] = []
     @ObservationIgnored private var writeCounter = 0
+    @ObservationIgnored private let iCloud: ICloudDriveCheck
+    @ObservationIgnored private var archiveTask: Task<Void, Never>?
+    @ObservationIgnored private var archiveGeneration = 0
 
     typealias SettingsChange = @Sendable (inout AppSettings) -> Void
 
-    init(provider: any UsageProvider, defaults: UserDefaults = .standard, loginItem: LoginItemController? = nil) {
+    init(
+        provider: any UsageProvider, defaults: UserDefaults = .standard, loginItem: LoginItemController? = nil,
+        iCloud: ICloudDriveCheck = .system
+    ) {
         self.provider = provider
         self.defaults = defaults
+        self.iCloud = iCloud
+        self.iCloudAvailable = iCloud.isAvailable()
+        self.dismissedNotices = Set(defaults.stringArray(forKey: Keys.dismissedNotices) ?? [])
+        // The Claude retention tip was replaced by archive notices; drop its dismissal flag.
+        defaults.removeObject(forKey: "dismissedClaudeRetentionTip")
         self.dashboard = DashboardModel(provider: provider)
         self.loginItem = loginItem ?? LoginItemController()
         self.unit = defaults.string(forKey: Keys.unit).flatMap(DisplayUnit.init(rawValue:)) ?? .cost
@@ -256,6 +281,8 @@ final class AppModel {
         // Gauge first: Overall's dashboard reuses it.
         await reloadGauge(detectDayChange: false)
         await reloadSourcesAndBadges()
+        // An ingest moves the last scan (and may push); keep the archive notices current.
+        await reloadArchive()
         dashboard.invalidate()
         syncDashboard()
     }
@@ -337,18 +364,27 @@ final class AppModel {
         }
     }
 
-    /// Finishes onboarding: applies the chosen sources, records completion in the core, then
-    /// runs the first ingest.
-    func completeOnboarding(enabled: [SourceID: Bool]) async {
+    /// Finishes onboarding: applies the chosen sources and archive destination, restores the
+    /// archive if asked (before any local scan, SPEC §4.1 Restore), records completion in the
+    /// core, then runs the first ingest.
+    ///
+    /// Returns `false`, leaving onboarding open, if the destination couldn't be set.
+    @discardableResult
+    func completeOnboarding(
+        enabled: [SourceID: Bool], destination: ArchiveDestination = .iCloudDrive, restore: Bool = false
+    ) async -> Bool {
         for source in SourceID.allCases {
             guard let on = enabled[source] else { continue }
             await serialized { [provider] in
                 do { try await provider.setSourceEnabled(source, enabled: on) } catch { self.lastError = error.localizedDescription }
             }
         }
+        guard await setArchiveDestination(destination) else { return false }
+        if restore { await restoreArchive() }
         await updateSettings { $0.onboardingCompleted = true }
         showOnboarding = false
         await refresh()
+        return true
     }
 
     func setSourceEnabled(_ source: SourceID, _ on: Bool) async {
@@ -442,6 +478,109 @@ final class AppModel {
     }
 
     func clearError() { lastError = nil }
+
+    // MARK: - Archive
+
+    /// Reloads the archive status (and re-checks iCloud Drive), replacing any load in flight.
+    func reloadArchive() async {
+        archiveTask?.cancel()
+        archiveGeneration += 1
+        let gen = archiveGeneration
+        let provider = self.provider
+        let task = Task {
+            do {
+                let status = try await provider.archiveStatus()
+                guard !Task.isCancelled, gen == archiveGeneration else { return }
+                iCloudAvailable = iCloud.isAvailable()
+                archive = status
+                pruneDismissedNotices()
+            } catch is CancellationError {
+            } catch {
+                if gen == archiveGeneration { lastError = error.localizedDescription }
+            }
+        }
+        archiveTask = task
+        await task.value
+    }
+
+    /// Notices to show in the window: active and not dismissed.
+    var notices: [ArchiveNotice] {
+        ArchiveNotice.active(status: archive, iCloudAvailable: iCloudAvailable, now: Date())
+            .filter { !dismissedNotices.contains($0.id) }
+    }
+
+    func dismiss(_ notice: ArchiveNotice) {
+        dismissedNotices.insert(notice.id)
+        defaults.set(Array(dismissedNotices).sorted(), forKey: Keys.dismissedNotices)
+    }
+
+    /// Forgets dismissals whose condition no longer holds, so the notice returns if it recurs.
+    private func pruneDismissedNotices() {
+        let active = Set(ArchiveNotice.active(status: archive, iCloudAvailable: iCloudAvailable, now: Date()).map(\.id))
+        let kept = dismissedNotices.intersection(active)
+        guard kept != dismissedNotices else { return }
+        dismissedNotices = kept
+        defaults.set(Array(kept).sorted(), forKey: Keys.dismissedNotices)
+    }
+
+    /// Looks at a destination without choosing it. A failed probe reports the destination as
+    /// unavailable; `nil` only if cancelled.
+    func probeDestination(_ destination: ArchiveDestination) async -> ArchiveProbe? {
+        do {
+            return try await provider.probeArchiveDestination(destination)
+        } catch is CancellationError {
+            return nil
+        } catch {
+            return ArchiveProbe(destination: destination, availability: .unavailable(.other(error.localizedDescription)))
+        }
+    }
+
+    /// Switches the archive destination (the core copies the existing files first).
+    @discardableResult
+    func setArchiveDestination(_ destination: ArchiveDestination) async -> Bool {
+        let ok = await archiveOperation(.switching) { provider in
+            try await provider.setArchiveDestination(destination)
+        }
+        await reloadArchive()
+        return ok
+    }
+
+    func backUpNow() async {
+        await archiveOperation(.backingUp) { provider in _ = try await provider.backUpNow() }
+        await reloadArchive()
+    }
+
+    /// Imports the archive (a restore when the local store is empty), then reloads everything.
+    func restoreArchive() async {
+        await archiveOperation(.restoring) { provider in _ = try await provider.pullArchive() }
+        await invalidate(.dataChanged)
+    }
+
+    /// Runs one archive write in provider-write order, tracking activity and errors.
+    @discardableResult
+    private func archiveOperation(
+        _ activity: ArchiveActivity, _ op: @escaping @Sendable (any UsageProvider) async throws -> Void
+    ) async -> Bool {
+        archiveActivity = activity
+        archiveActionError = nil
+        let ok = await serialized { [provider] in
+            do {
+                try await op(provider)
+                return true
+            } catch {
+                self.archiveActionError = error.localizedDescription
+                return false
+            }
+        }
+        archiveActivity = nil
+        return ok
+    }
+}
+
+enum ArchiveActivity: Sendable, Equatable {
+    case switching
+    case backingUp
+    case restoring
 }
 
 // MARK: - Previews
@@ -453,7 +592,8 @@ extension AppModel {
         let defaults = UserDefaults(suiteName: "AgentBarPreview-\(scenario.rawValue)") ?? .standard
         let model = AppModel(
             provider: MockUsageProvider(scenario: scenario, latency: .zero, ingestLatency: .zero),
-            defaults: defaults, loginItem: LoginItemController(registersOnFirstLaunch: false))
+            defaults: defaults, loginItem: LoginItemController(registersOnFirstLaunch: false),
+            iCloud: scenario.iCloudCheck)
         model.selection = selection
         model.dashboard.isActive = true
         Task { await model.start(ingest: false) }
