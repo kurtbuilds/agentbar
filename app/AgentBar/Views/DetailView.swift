@@ -14,6 +14,8 @@ struct DetailView: View {
                 SummaryCards(summary: summary, baseline: baseline)
                 WeekdayChart(item: item, baseline: baseline?.baseline)
                 WeeklyChart(item: item)
+                HeatmapView(item: item, firstEvent: summary.firstEvent)
+                ProjectsTable(item: item)
             }
             .padding(20)
             .frame(maxWidth: .infinity, alignment: .leading)
