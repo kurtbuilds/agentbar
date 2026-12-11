@@ -3,8 +3,14 @@
 //! Ported from tokscale (MIT): `crates/tokscale-core/src/sessions/codex.rs`
 //! (token_count accounting, the out-of-order snapshot heuristic, fork-replay
 //! skipping, `token_usage_record` settlement, dedup identities) and the Codex
-//! root in `clients.rs`. Agent bucketing, service tiers, OpenClaw ownership,
-//! headless `codex exec` JSON and turn/duration bookkeeping are not ported.
+//! root in `clients.rs`. Agent bucketing, OpenClaw ownership, headless
+//! `codex exec` JSON and turn/duration bookkeeping are not ported.
+//!
+//! Service tier: an `event_msg` / `thread_settings_applied` line with
+//! `thread_settings.service_tier == "priority"` puts the thread on priority
+//! processing until a later one names another tier. Calls made meanwhile are
+//! emitted with the model id suffixed by [`crate::pricing::PRIORITY_SUFFIX`],
+//! which pricing bills at twice the standard rate (as tokscale does).
 //!
 //! Layout: `$CODEX_HOME/{sessions/YYYY/MM/DD,archived_sessions}/rollout-*.jsonl`
 //! and their `.jsonl.zst` archives. A rollout starts with `session_meta`
@@ -35,8 +41,9 @@ impl SourceParser for CodexParser {
 
     /// 2: archives count records pending at EOF, record keys for confirmed
     /// records, fork-child scope, absurd counts skipped, versioned state.
+    /// 3: priority service tier marked on the model id.
     fn parser_version(&self) -> u32 {
-        2
+        3
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
@@ -192,6 +199,13 @@ struct Payload {
     cwd: Option<String>,
     /// `world_state` snapshot.
     state: Option<Value>,
+    /// `thread_settings_applied`.
+    thread_settings: Option<ThreadSettings>,
+}
+
+#[derive(Deserialize)]
+struct ThreadSettings {
+    service_tier: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -405,6 +419,10 @@ struct State {
     // `token_usage_record` settlement.
     pending_record: Option<PendingRecord>,
     settled_records: VecDeque<Totals>,
+
+    /// The thread is on the priority service tier.
+    #[serde(default)]
+    priority: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -415,6 +433,9 @@ struct PendingRecord {
     response_id: Option<String>,
     model: Option<String>,
     after_compacted: bool,
+    /// The priority tier was on when the record was written.
+    #[serde(default)]
+    priority: bool,
 }
 
 const SETTLED_RECORD_LIMIT: usize = 16;
@@ -473,6 +494,7 @@ struct Draft {
     ts_ms: i64,
     model: Option<String>,
     tokens: TokenBreakdown,
+    priority: bool,
 }
 
 struct FileParser {
@@ -557,6 +579,7 @@ impl FileParser {
                     response_id: payload.response_id.clone(),
                     model: extract_model(&payload),
                     after_compacted: false,
+                    priority: self.state.priority,
                 });
             }
             return;
@@ -652,6 +675,15 @@ impl FileParser {
                 }
                 return;
             }
+        }
+
+        // After the fork-replay skip: a fork child's replayed parent settings
+        // don't carry over (matches tokscale).
+        if is_event("thread_settings_applied")
+            && let Some(settings) = &payload.thread_settings
+        {
+            self.state.priority =
+                settings.service_tier.as_ref().and_then(Value::as_str) == Some("priority");
         }
 
         if ty == "world_state"
@@ -860,6 +892,7 @@ impl FileParser {
             ts_ms,
             model,
             tokens: usage.tokens(),
+            priority: self.state.priority,
         });
     }
 
@@ -891,6 +924,7 @@ impl FileParser {
             ts_ms,
             model: r.model.or_else(|| self.state.model.clone()),
             tokens,
+            priority: r.priority,
         });
     }
 
@@ -955,7 +989,14 @@ impl FileParser {
                 source: SourceKind::Codex,
                 dedup_key: d.key,
                 ts_ms: d.ts_ms,
-                model: d.model.unwrap_or_else(|| "unknown".to_string()),
+                model: {
+                    let model = d.model.unwrap_or_else(|| "unknown".to_string());
+                    if d.priority {
+                        model + crate::pricing::PRIORITY_SUFFIX
+                    } else {
+                        model
+                    }
+                },
                 session_id: st.session_id.clone().or(Some(self.path_session.clone())),
                 cwd: st.cwd.clone(),
                 tokens: d.tokens,
@@ -1167,6 +1208,49 @@ mod tests {
             assert_eq!(events, full.events, "split at byte {cut}");
             assert_eq!(second.resume.byte_offset, content.len() as u64);
         }
+    }
+
+    fn thread_tier(sec: u32, tier: &str) -> String {
+        format!(
+            r#"{{"timestamp":"2026-11-03T11:00:{sec:02}.000Z","type":"event_msg","payload":{{"type":"thread_settings_applied","thread_settings":{{"model":"gpt-5","service_tier":{tier}}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn priority_service_tier_marks_the_model_until_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rollout-x.jsonl");
+        let lines = [
+            meta("s1", ""),
+            turn_context("t1", "gpt-5"),
+            token_count(2, Some(usage(100, 0, 10, 0)), Some(usage(100, 0, 10, 0))),
+            thread_tier(3, r#""priority""#),
+            token_count(4, Some(usage(300, 0, 30, 0)), Some(usage(200, 0, 20, 0))),
+            thread_tier(5, r#""default""#),
+            token_count(6, Some(usage(400, 0, 40, 0)), Some(usage(100, 0, 10, 0))),
+            thread_tier(7, r#""priority""#),
+            thread_tier(8, "null"),
+            token_count(9, Some(usage(500, 0, 50, 0)), Some(usage(100, 0, 10, 0))),
+            thread_tier(10, r#""priority""#),
+        ];
+        write_lines(&path, &lines);
+        let out = CodexParser.parse(&path, None).unwrap();
+        let models: Vec<_> = out.events.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, ["gpt-5", "gpt-5 (priority)", "gpt-5", "gpt-5"]);
+
+        // The tier travels in the resume state.
+        let more = [
+            token_count(11, Some(usage(600, 0, 60, 0)), Some(usage(100, 0, 10, 0))),
+            String::new(),
+        ];
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(f, "{}", more.join("\n").trim_end()).unwrap();
+        let next = CodexParser.parse(&path, Some(&out.resume)).unwrap();
+        let models: Vec<_> = next.events.iter().map(|e| e.model.as_str()).collect();
+        assert_eq!(models, ["gpt-5 (priority)"]);
     }
 
     #[test]
