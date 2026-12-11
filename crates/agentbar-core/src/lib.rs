@@ -7,6 +7,7 @@
 //! - `sources::*` — one parser per provider (Stack B).
 //! - `store`, `ingest`, `pricing`, `aggregate`, `gauge` — engine (Stack A).
 
+pub mod aggregate;
 pub mod ingest;
 pub mod model;
 pub mod parser;
