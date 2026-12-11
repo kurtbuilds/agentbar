@@ -232,6 +232,9 @@ final class AppModel {
     /// Calls while an ingest is in flight are coalesced: they schedule one more pass after the
     /// current one (so e.g. a source enabled mid-ingest is picked up) and return when it ends.
     func refresh() async {
+        // Nothing is ingested until the user finishes onboarding (SPEC §9.5); the core gates
+        // ingest the same way.
+        guard !showOnboarding else { return }
         if let refreshTask {
             refreshAgain = true
             await refreshTask.value
@@ -478,6 +481,9 @@ final class AppModel {
     }
 
     func clearError() { lastError = nil }
+
+    /// Shows an error that didn't come from a model operation (e.g. opening the database).
+    func reportError(_ message: String) { lastError = message }
 
     // MARK: - Archive
 

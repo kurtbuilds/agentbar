@@ -1,7 +1,7 @@
 import Foundation
 
-/// The app's only view of usage data. `MockUsageProvider` implements it today; the integration
-/// phase adds a `RustUsageProvider` that adapts the UniFFI `AgentBarCore` object (SPEC §7).
+/// The app's only view of usage data. `RustUsageProvider` adapts the UniFFI `AgentBarCore`
+/// object (SPEC §7); `MockUsageProvider` backs previews, tests and `-AgentBarMock <scenario>`.
 ///
 /// Days are local-midnight `Date`s of logical days (see `UsageModels.swift`).
 ///
@@ -87,20 +87,21 @@ protocol UsageProvider: Sendable {
     @concurrent func pullArchive() async throws -> ArchivePullReport
 }
 
-/// Runs blocking work (synchronous Rust/UniFFI calls) on one dedicated serial queue and suspends
+/// Runs blocking work (synchronous Rust/UniFFI calls) on a dedicated dispatch queue and suspends
 /// the calling task until it finishes, so neither the main thread nor the cooperative pool blocks.
 ///
-/// Serial on purpose: the core serializes on a connection mutex anyway, and a single queue keeps
-/// requests in submission order. A long ingest therefore delays queries queued behind it; if
-/// that matters, give ingest its own executor (the core is `Send + Sync`).
+/// A serial executor keeps work in submission order; a `concurrent` one runs independent calls
+/// side by side. `RustUsageProvider` uses one of each: queries go to a concurrent executor (the
+/// core's reader pool never waits for the writer) and writes to a serial one, so a long ingest
+/// never delays a query.
 ///
 /// Cancellation is checked before the work starts. Work already running on the queue can't be
 /// interrupted; its result is simply discarded by callers that were cancelled meanwhile.
 final class BlockingCoreExecutor: Sendable {
     private let queue: DispatchQueue
 
-    init(label: String, qos: DispatchQoS = .userInitiated) {
-        queue = DispatchQueue(label: label, qos: qos)
+    init(label: String, qos: DispatchQoS = .userInitiated, concurrent: Bool = false) {
+        queue = DispatchQueue(label: label, qos: qos, attributes: concurrent ? .concurrent : [])
     }
 
     func run<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {

@@ -27,12 +27,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsWindow: NSWindow?
     private var galleryWindow: NSWindow?
     private var minuteTimer: Timer?
+    /// FSEvents + 5-minute ingest triggers; only with the real core.
+    private var scheduler: IngestScheduler?
+    private let rustProvider: RustUsageProvider?
 
     override init() {
-        let scenario = MockScenario.fromEnvironment()
-        let iCloud = ICloudDriveCheck.fromEnvironment(fallback: scenario.iCloudCheck)
-        model = AppModel(provider: MockUsageProvider(scenario: scenario, iCloud: iCloud), iCloud: iCloud)
+        // The real core by default; `-AgentBarMock <scenario>` (or AGENTBAR_MOCK) for fake data.
+        let mockRequested = ProcessInfo.processInfo.environment["AGENTBAR_MOCK"] != nil
+            || UserDefaults.standard.string(forKey: "AgentBarMock") != nil
+        var openError: String?
+        var rust: RustUsageProvider?
+        if !mockRequested {
+            do { rust = try RustUsageProvider() } catch { openError = error.localizedDescription }
+        }
+        rustProvider = rust
+        if let rust {
+            model = AppModel(provider: rust, iCloud: ICloudDriveCheck.fromEnvironment(fallback: .system))
+        } else {
+            // Mock data, or nothing at all if the database couldn't be opened.
+            let scenario = mockRequested ? MockScenario.fromEnvironment() : .empty
+            let iCloud = ICloudDriveCheck.fromEnvironment(fallback: scenario.iCloudCheck)
+            model = AppModel(provider: MockUsageProvider(scenario: scenario, iCloud: iCloud), iCloud: iCloud)
+        }
         super.init()
+        if let openError { model.reportError("Couldn't open the AgentBar database: \(openError)") }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -60,6 +78,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(appDidBecomeActive(_:)), name: NSApplication.didBecomeActiveNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(systemDidWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(timeZoneDidChange(_:)), name: .NSSystemTimeZoneDidChange, object: nil)
+
+        if let rust = rustProvider {
+            scheduler = IngestScheduler(
+                roots: { await rust.watchRoots() }, ingest: { [weak self] in await self?.model.refresh() })
+            observeEnabledSources()
+        }
 
         let defaults = UserDefaults.standard
         if ProcessInfo.processInfo.environment["AGENTBAR_OPEN_WINDOW"] == "1" || defaults.bool(forKey: "AgentBarOpenWindow") {
@@ -88,7 +114,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             } else {
                 await model.refresh()
             }
+            scheduler?.start()
         }
+    }
+
+    /// Watches the enabled sources' folders again whenever the set of enabled sources changes.
+    private func observeEnabledSources() {
+        withObservationTracking {
+            _ = model.enabledSources.map(\.source)
+        } onChange: { [weak self] in
+            Task { @MainActor in
+                guard let self else { return }
+                await self.scheduler?.updateRoots()
+                self.observeEnabledSources()
+            }
+        }
+    }
+
+    @objc private func timeZoneDidChange(_ note: Notification) {
+        NSTimeZone.resetSystemTimeZone()
+        rustProvider?.setTimeZone(.current)
+        Task { await model.invalidate(.settingsChanged) }
     }
 
     @objc private func appDidBecomeActive(_ note: Notification) {

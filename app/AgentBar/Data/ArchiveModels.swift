@@ -180,11 +180,9 @@ enum ArchiveError: LocalizedError, Equatable, Sendable {
 struct ICloudDriveCheck: Sendable {
     let isAvailable: @Sendable () -> Bool
 
-    /// `~/Library/Mobile Documents/com~apple~CloudDocs`, the iCloud Drive root.
-    static var driveRoot: URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appending(path: "Library/Mobile Documents/com~apple~CloudDocs", directoryHint: .isDirectory)
-    }
+    /// `~/Library/Mobile Documents/com~apple~CloudDocs`, the iCloud Drive root (a stand-in
+    /// folder under `-AgentBarDataDir` in development runs; see `AppPaths`).
+    static var driveRoot: URL { AppPaths.current.iCloudDriveRoot }
 
     /// `iCloud Drive/AgentBar/`, the archive folder (SPEC §4.1).
     static var archiveDirectory: URL { driveRoot.appending(path: "AgentBar", directoryHint: .isDirectory) }
@@ -193,7 +191,7 @@ struct ICloudDriveCheck: Sendable {
     /// build doesn't have, so it's only a positive signal; the drive folder existing is the
     /// main one.
     static let system = ICloudDriveCheck {
-        if FileManager.default.ubiquityIdentityToken != nil { return true }
+        if !AppPaths.current.isRelocated, FileManager.default.ubiquityIdentityToken != nil { return true }
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: driveRoot.path, isDirectory: &isDirectory) && isDirectory.boolValue
     }
