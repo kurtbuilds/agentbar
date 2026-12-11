@@ -127,9 +127,11 @@ impl std::ops::AddAssign for TokenBreakdown {
 /// One billable model call, as emitted by a [`crate::SourceParser`].
 ///
 /// Identity is `(source, dedup_key)`. The same key may be emitted many times
-/// (re-parses, resumed sessions copying history, archived copies); the store
-/// merges duplicates with [`TokenBreakdown::merge_max`] and keeps the earliest
-/// timestamp, so emitting duplicates is always safe.
+/// (re-parses, resumed sessions copying history, archived copies), so emitting
+/// duplicates is always safe. The store combines them by parser version: a
+/// newer version replaces the row, an older one is ignored, and the same
+/// version merges field-wise (max per field, with cache writes split-aware)
+/// keeping the earliest timestamp. See [`crate::store::merge_tokens`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageEvent {
     pub source: SourceKind,
