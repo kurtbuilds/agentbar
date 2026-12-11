@@ -89,7 +89,9 @@ fn nothing_is_ingested_before_onboarding() {
     let r = fx.core.ingest().unwrap();
     assert!(r.ran && r.events_upserted > 0, "{r:?}");
     let summary = fx.core.summary(CoreFilter::default()).unwrap();
-    assert_eq!(summary.all_time.events, r.events_upserted);
+    // Upserts also count merges of duplicates (resumed sessions, streaming), so
+    // there are at most as many rows as upserts.
+    assert!(summary.all_time.events > 0 && summary.all_time.events <= r.events_upserted);
     assert!(summary.all_time.tokens.input > 0);
 }
 
