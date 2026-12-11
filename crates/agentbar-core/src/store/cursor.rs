@@ -2,6 +2,7 @@
 
 use super::{EventRecord, Result, Store, upsert_events_in};
 use crate::model::SourceKind;
+use crate::pricing::Pricing;
 use rusqlite::{OptionalExtension, Row, params};
 
 /// What the engine remembers about a parsed file.
@@ -19,9 +20,13 @@ pub struct FileCursor {
     pub state: Vec<u8>,
     /// Max mtime of the file's companion paths, if any existed.
     pub companion_mtime_ns: Option<i64>,
+    /// Fingerprint of the bytes before `byte_offset` (AppendOnly files),
+    /// checked before resuming so a file truncated and regrown in place is
+    /// re-parsed in full. `None` = unknown (never resume).
+    pub prefix_hash: Option<i64>,
 }
 
-const COLUMNS: &str = "path, source_id, size, mtime_ns, inode, byte_offset, parser_version, state, companion_mtime_ns";
+const COLUMNS: &str = "path, source_id, size, mtime_ns, inode, byte_offset, parser_version, state, companion_mtime_ns, prefix_hash";
 
 fn from_row(r: &Row<'_>) -> rusqlite::Result<Option<FileCursor>> {
     let source_id: String = r.get(1)?;
@@ -38,6 +43,7 @@ fn from_row(r: &Row<'_>) -> rusqlite::Result<Option<FileCursor>> {
         parser_version: r.get::<_, i64>(6)? as u32,
         state: r.get::<_, Option<Vec<u8>>>(7)?.unwrap_or_default(),
         companion_mtime_ns: r.get(8)?,
+        prefix_hash: r.get(9)?,
     }))
 }
 
@@ -82,15 +88,22 @@ impl Store {
     }
 
     /// Store a file's events and its new cursor atomically, so a crash can
-    /// never advance the cursor past events that were not saved.
-    /// Returns the number of event rows inserted or changed.
-    pub fn commit_file(&self, events: &[EventRecord], cursor: &FileCursor) -> Result<u64> {
+    /// never advance the cursor past events that were not saved. New and
+    /// changed rows are priced with `pricing` in the same transaction, so
+    /// costs are visible as soon as the rows are (no $0 window during a long
+    /// first ingest). Returns the number of event rows inserted or changed.
+    pub fn commit_file(
+        &self,
+        events: &[EventRecord],
+        cursor: &FileCursor,
+        pricing: &Pricing,
+    ) -> Result<u64> {
         let tx = self.conn.unchecked_transaction()?;
-        let changed = upsert_events_in(&tx, events)?;
+        let changed = upsert_events_in(&tx, events, Some(pricing))?;
         tx.execute(
             &format!(
                 "INSERT OR REPLACE INTO file_cursor ({COLUMNS})
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
             ),
             params![
                 cursor.path,
@@ -102,6 +115,7 @@ impl Store {
                 i64::from(cursor.parser_version),
                 cursor.state,
                 cursor.companion_mtime_ns,
+                cursor.prefix_hash,
             ],
         )?;
         tx.commit()?;

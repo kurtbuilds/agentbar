@@ -26,7 +26,7 @@ pub const BUNDLED_MODELS_DEV: &str = include_str!("../../data/models-dev.json");
 
 /// Bump when resolution or the cost formula changes, so stored costs are
 /// recomputed even if the price data is unchanged.
-const ALGORITHM_VERSION: u64 = 1;
+const ALGORITHM_VERSION: u64 = 2;
 
 const PROVIDERS: [Provider; 3] = [Provider::Anthropic, Provider::OpenAi, Provider::Google];
 
@@ -38,12 +38,17 @@ pub enum Provider {
 }
 
 impl Provider {
-    fn models_dev_id(self) -> &'static str {
+    /// The models.dev provider id (also stored in `price.source`).
+    pub fn id(self) -> &'static str {
         match self {
             Provider::Anthropic => "anthropic",
             Provider::OpenAi => "openai",
             Provider::Google => "google",
         }
+    }
+
+    pub fn from_id(id: &str) -> Option<Provider> {
+        PROVIDERS.into_iter().find(|p| p.id() == id)
     }
 }
 
@@ -243,7 +248,7 @@ impl Pricing {
         let mut providers: HashMap<String, serde_json::Value> = serde_json::from_str(json)?;
         let mut models = BTreeMap::new();
         for provider in PROVIDERS {
-            let Some(p) = providers.remove(provider.models_dev_id()) else {
+            let Some(p) = providers.remove(provider.id()) else {
                 continue;
             };
             let Ok(p) = serde_json::from_value::<MdProvider>(p) else {
@@ -288,6 +293,11 @@ impl Pricing {
 
     pub fn len(&self) -> usize {
         self.models.len()
+    }
+
+    /// Every priced model, by pricing key.
+    pub fn models(&self) -> &BTreeMap<String, ModelPrice> {
+        &self.models
     }
 
     pub fn is_empty(&self) -> bool {
