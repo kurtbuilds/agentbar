@@ -51,10 +51,23 @@ actor MockUsageProvider: UsageProvider {
     private var deleted: Set<SourceID> = []
     private var newSources: Set<SourceID> = []
     private var appSettings = AppSettings(lastPriceRefresh: Date().addingTimeInterval(-3 * 3600))
+    private let queryLatency: Duration
+    private let ingestLatency: Duration
 
-    init(scenario: MockScenario = .fromEnvironment(), now: @escaping @Sendable () -> Date = { Date() }) {
+    /// - Parameters:
+    ///   - latency: Simulated time per query; previews and tests pass `.zero`.
+    init(
+        scenario: MockScenario = .fromEnvironment(),
+        now: @escaping @Sendable () -> Date = { Date() },
+        latency: Duration = .milliseconds(40),
+        ingestLatency: Duration = .milliseconds(350)
+    ) {
         self.scenario = scenario
         self.nowProvider = now
+        self.queryLatency = latency
+        self.ingestLatency = ingestLatency
+        // The core persists `onboarding_completed`; scenarios that already ingested have it set.
+        appSettings.onboardingCompleted = scenario == .normal || scenario == .newsource
         var cal = Calendar(identifier: .iso8601)
         cal.timeZone = .current
         cal.locale = .current
@@ -88,7 +101,7 @@ actor MockUsageProvider: UsageProvider {
         return min(max(nowProvider().timeIntervalSince(start) / 86_400, 0), 1)
     }
 
-    private func weekdayIndex(_ day: Date) -> Int { (calendar.component(.weekday, from: day) + 5) % 7 }
+    private func weekdayIndex(_ day: Date) -> Int { calendar.mondayFirstWeekday(of: day) }
 
     private func addDays(_ n: Int, to day: Date) -> Date { calendar.date(byAdding: .day, value: n, to: day)! }
 
@@ -141,7 +154,7 @@ actor MockUsageProvider: UsageProvider {
             if vacationRange.contains(day) { continue }
             // Stable per-calendar-day seed.
             let seed = Int(day.timeIntervalSince1970 / 86_400)
-            let weekday = (calendar.component(.weekday, from: day) + 5) % 7
+            let weekday = calendar.mondayFirstWeekday(of: day)
             let weekend = weekday >= 5
             let busyness = 0.7 + 0.6 * rand(seed, 99)  // shared "how busy was I" factor
 
@@ -263,44 +276,52 @@ actor MockUsageProvider: UsageProvider {
         return out
     }
 
-    private func latency() async {
-        try? await Task.sleep(for: .milliseconds(40))
+    /// Simulated query time. Throws `CancellationError` if the calling task is cancelled, like a
+    /// real provider should, instead of swallowing it.
+    private func latency(_ duration: Duration? = nil) async throws {
+        let d = duration ?? queryLatency
+        if d > .zero { try await Task.sleep(for: d) }
+        try Task.checkCancellation()
     }
 
     // MARK: - Queries
 
-    func gauge(unit: DisplayUnit) async throws -> GaugeState {
+    /// SPEC §6, applied to one source or to all enabled sources. The first qualifying mode wins;
+    /// today and zero-usage days never count toward a baseline.
+    func gauge(unit: DisplayUnit, source: SourceID?) async throws -> GaugeState {
+        try await latency()
         let today = self.today
-        let days = byDay(UsageQuery())
+        let days = byDay(UsageQuery(source: source)).filter { $0.value.value(unit) > 0 }
         let todayValue = days[today]?.value(unit) ?? 0
-        let first = days.keys.min()
-
-        // 1. Weekday mode: ≥ 28 days of history, ≥ 2 active same-weekday days in the trailing 28.
-        if let first, calendar.dateComponents([.day], from: first, to: today).day! >= 28 {
-            let sameWeekday = (1...4).map { addDays(-7 * $0, to: today) }.filter { (days[$0]?.value(unit) ?? 0) > 0 }
-            if sameWeekday.count >= 2 {
-                let baseline = sameWeekday.map { days[$0]!.value(unit) }.reduce(0, +) / Double(sameWeekday.count)
-                return GaugeState(
-                    fill: todayValue / baseline, mode: .weekday4w, unit: unit, today: todayValue,
-                    baseline: baseline, baselineDays: sameWeekday.sorted(), day: today)
-            }
+        func mean(_ ds: [Date]) -> Double {
+            ds.reduce(0) { $0 + (days[$1]?.value(unit) ?? 0) } / Double(ds.count)
         }
-        // 2. Trailing-7 mode.
-        let trailing = (1...7).map { addDays(-$0, to: today) }.filter { (days[$0]?.value(unit) ?? 0) > 0 }
-        if !trailing.isEmpty {
-            let baseline = trailing.map { days[$0]!.value(unit) }.reduce(0, +) / Double(trailing.count)
+        func state(_ mode: BaselineMode, _ baselineDays: [Date]) -> GaugeState {
+            let baseline = mean(baselineDays)
             return GaugeState(
-                fill: todayValue / baseline, mode: .trailing7d, unit: unit, today: todayValue,
-                baseline: baseline, baselineDays: trailing.sorted(), day: today)
+                fill: todayValue / baseline, mode: mode, unit: unit, today: todayValue,
+                baseline: baseline, baselineDays: baselineDays.sorted(), day: today)
         }
-        // 3. Time-of-day mode.
+
+        // 1. Weekday mode: history spanning ≥ 28 days, and ≥ 2 active days of today's weekday
+        //    among the trailing 28 (today − 7, −14, −21, −28).
+        let firstPastDay = days.keys.filter { $0 < today }.min()
+        let span = firstPastDay.flatMap { calendar.dateComponents([.day], from: $0, to: today).day } ?? 0
+        if span >= 28 {
+            let sameWeekday = (1...4).map { addDays(-7 * $0, to: today) }.filter { days[$0] != nil }
+            if sameWeekday.count >= 2 { return state(.weekday4w, sameWeekday) }
+        }
+        // 2. Trailing-7 mode: ≥ 1 active day in the trailing 7.
+        let trailing = (1...7).map { addDays(-$0, to: today) }.filter { days[$0] != nil }
+        if !trailing.isEmpty { return state(.trailing7d, trailing) }
+        // 3. Time-of-day mode: no usable history.
         return GaugeState(
             fill: elapsedFraction, mode: .timeOfDay, unit: unit, today: todayValue,
             baseline: nil, baselineDays: [], day: today)
     }
 
     func summary(_ query: UsageQuery) async throws -> UsageSummary {
-        await latency()
+        try await latency()
         let today = self.today
         let week = weekStart(today)
         let month = calendar.dateInterval(of: .month, for: today)!.start
@@ -320,12 +341,12 @@ actor MockUsageProvider: UsageProvider {
     }
 
     func daily(_ query: UsageQuery) async throws -> [UsageDay] {
-        await latency()
+        try await latency()
         return byDay(query).map { UsageDay(day: $0.key, amount: $0.value) }.sorted { $0.day < $1.day }
     }
 
     func weekly(_ query: UsageQuery) async throws -> [UsageWeek] {
-        await latency()
+        try await latency()
         var weeks: [Date: [SourceID: UsageAmount]] = [:]
         let rows = visible(query)
         for r in rows { weeks[weekStart(r.day), default: [:]][r.source, default: .zero] += r.amount }
@@ -342,7 +363,7 @@ actor MockUsageProvider: UsageProvider {
     }
 
     func weekdayAverages(_ query: UsageQuery) async throws -> [WeekdayAverage] {
-        await latency()
+        try await latency()
         var sums = Array(repeating: (cost: 0.0, tokens: 0.0, days: 0), count: 7)
         for (day, a) in byDay(query) where !a.isZero {
             let i = weekdayIndex(day)
@@ -358,7 +379,7 @@ actor MockUsageProvider: UsageProvider {
     }
 
     func heatmap(_ query: UsageQuery, unit: DisplayUnit) async throws -> [HeatmapCell] {
-        await latency()
+        try await latency()
         let days = byDay(query)
         guard let since = query.range.since ?? days.keys.min() else { return [] }
         let until = min(query.range.until ?? today, today)
@@ -381,7 +402,7 @@ actor MockUsageProvider: UsageProvider {
     }
 
     func projects(_ query: UsageQuery) async throws -> [ProjectUsage] {
-        await latency()
+        try await latency()
         var map: [String: ProjectUsage] = [:]
         for r in visible(query) {
             let name = r.project == "(unknown)" ? "(unknown)" : (r.project as NSString).lastPathComponent
@@ -440,7 +461,7 @@ actor MockUsageProvider: UsageProvider {
     }
 
     func detectedSources() async throws -> [SourceStatus] {
-        await latency()
+        try await latency()
         return SourceID.allCases.map(status)
     }
 
@@ -462,7 +483,7 @@ actor MockUsageProvider: UsageProvider {
     // MARK: - Ingest and settings
 
     func refresh() async throws -> RefreshReport {
-        try await Task.sleep(for: .milliseconds(350))
+        try await latency(ingestLatency)
         var added = 0
         if !ingested && scenario != .empty && enabled.values.contains(true) {
             ingested = true
