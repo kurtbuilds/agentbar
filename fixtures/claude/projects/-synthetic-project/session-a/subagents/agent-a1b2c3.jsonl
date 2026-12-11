@@ -1,0 +1,1 @@
+{"type":"assistant","isSidechain":true,"agentId":"a1b2c3","uuid":"u-30","timestamp":"2026-11-01T10:05:00.000Z","sessionId":"00000000-0000-4000-8000-00000000000a","cwd":"/synthetic/project","requestId":"req_20","message":{"id":"msg_20","model":"claude-haiku-4-5","usage":{"input_tokens":9,"cache_creation_input_tokens":0,"cache_read_input_tokens":100,"output_tokens":30}}}
