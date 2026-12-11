@@ -181,6 +181,35 @@ fn bundled_snapshot_resolves_agent_model_ids() {
     assert_eq!(r("gpt"), None);
 }
 
+#[test]
+fn size_words_are_never_stripped() {
+    let p = Pricing::bundled();
+    let r = |m: &str| p.resolve(m);
+    let s = |k: &str| Some(k.to_string());
+    // Smaller models must not fall back to their (up to 9x pricier) base.
+    assert_eq!(r("o3-mini-high"), None);
+    assert_eq!(r("o3-mini"), None);
+    assert_eq!(r("gpt-5.6-codex-mini"), None);
+    assert_eq!(r("gpt-5.5-mini"), None);
+    assert_eq!(r("gpt-5.5-nano"), None);
+    assert_eq!(r("gemini-3.6-flash-lite"), None);
+    assert_eq!(r("o3-pro-high"), s("o3-pro"));
+    // Exact size-variant ids resolve to themselves, with effort suffixes.
+    assert_eq!(r("gpt-5-mini"), s("gpt-5-mini"));
+    assert_eq!(r("gpt-5.4-mini-high"), s("gpt-5.4-mini"));
+    assert_eq!(r("gpt-5.4-nano-2026-03-01"), s("gpt-5.4-nano"));
+    assert_eq!(r("gemini-2.5-flash-lite"), s("gemini-2.5-flash-lite"));
+    // Effort / variant suffixes are still stripped.
+    assert_eq!(r("gpt-5.4-xhigh"), s("gpt-5.4"));
+    assert_eq!(r("gpt-5.4-minimal"), s("gpt-5.4"));
+    assert_eq!(r("gpt-5.4-medium"), s("gpt-5.4"));
+    assert_eq!(r("gpt-5.4-low"), s("gpt-5.4"));
+    assert_eq!(r("gpt-5.5-thinking"), s("gpt-5.5"));
+    assert_eq!(r("o3-high"), s("o3"));
+    // An unknown word stops stripping.
+    assert_eq!(r("gpt-5.4-turbo"), None);
+}
+
 fn ev(key: &str, model: &str, tokens: TokenBreakdown) -> EventRecord {
     EventRecord {
         event: UsageEvent {
@@ -193,6 +222,7 @@ fn ev(key: &str, model: &str, tokens: TokenBreakdown) -> EventRecord {
             tokens,
         },
         project: None,
+        parser_version: 1,
     }
 }
 
