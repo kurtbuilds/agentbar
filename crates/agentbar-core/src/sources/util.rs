@@ -130,6 +130,38 @@ pub(crate) fn dedup_paths(paths: Vec<PathBuf>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// Test-only reimplementation of the store's merge of duplicate rows
+/// (`(source, dedup_key)` collisions across parses): per-field max, earliest
+/// timestamp, and split-aware cache writes (`total = max(totals)`,
+/// `1h = max(1h)`, `5m = total - 1h`). Kept independent of the parsers' own
+/// merge code so tests can check that the two agree.
+#[cfg(test)]
+pub(crate) fn store_merge<'a>(
+    events: impl IntoIterator<Item = &'a crate::UsageEvent>,
+) -> std::collections::BTreeMap<String, crate::UsageEvent> {
+    let mut rows = std::collections::BTreeMap::new();
+    for e in events {
+        rows.entry(e.dedup_key.clone())
+            .and_modify(|row: &mut crate::UsageEvent| {
+                let (a, b) = (row.tokens, e.tokens);
+                let total_w =
+                    (a.cache_write_5m + a.cache_write_1h).max(b.cache_write_5m + b.cache_write_1h);
+                let w1h = a.cache_write_1h.max(b.cache_write_1h);
+                row.tokens = crate::TokenBreakdown {
+                    input: a.input.max(b.input),
+                    output: a.output.max(b.output),
+                    reasoning: a.reasoning.max(b.reasoning),
+                    cache_read: a.cache_read.max(b.cache_read),
+                    cache_write_5m: total_w - w1h,
+                    cache_write_1h: w1h,
+                };
+                row.ts_ms = row.ts_ms.min(e.ts_ms);
+            })
+            .or_insert_with(|| e.clone());
+    }
+    rows
+}
+
 /// Test helper for the `#[ignore]`d real-data checks: per-month event counts
 /// and token sums (no content, paths or ids).
 #[cfg(test)]

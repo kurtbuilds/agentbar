@@ -118,7 +118,7 @@ struct Message {
     usage: Option<Value>,
 }
 
-/// The Anthropic usage block, as raw (unclamped-against-each-other) counters.
+/// One record's Anthropic usage block.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Usage {
     input: u64,
@@ -127,10 +127,6 @@ struct Usage {
     /// `cache_creation_input_tokens` (5m + 1h).
     cache_write: u64,
     cache_write_1h: u64,
-    /// Whether the record reports the prompt/caching split (either cache key
-    /// present). See tokscale `AnthropicUsage::reports_cache_split`.
-    split: bool,
-    has_input: bool,
 }
 
 impl Usage {
@@ -139,17 +135,17 @@ impl Usage {
         let w1h = json_count(creation.and_then(|c| c.get("ephemeral_1h_input_tokens")));
         let w5m = json_count(creation.and_then(|c| c.get("ephemeral_5m_input_tokens")));
         let total = json_count(u.get("cache_creation_input_tokens"));
-        let read = json_count(u.get("cache_read_input_tokens"));
-        let input = json_count(u.get("input_tokens"));
+        let split_sum = w5m.unwrap_or(0).saturating_add(w1h.unwrap_or(0));
         Usage {
-            input: input.unwrap_or(0),
+            input: json_count(u.get("input_tokens")).unwrap_or(0),
             output: json_count(u.get("output_tokens")).unwrap_or(0),
-            cache_read: read.unwrap_or(0),
-            // Only the split present: its sum is the total.
-            cache_write: total.unwrap_or(w5m.unwrap_or(0).saturating_add(w1h.unwrap_or(0))),
+            cache_read: json_count(u.get("cache_read_input_tokens")).unwrap_or(0),
+            // The split is part of the total. A partial record can carry the
+            // split before (or without) the total, so the total is never
+            // taken below the split's sum: that keeps the 1h bucket for a
+            // later duplicate that reports only the total.
+            cache_write: total.unwrap_or(0).max(split_sum),
             cache_write_1h: w1h.unwrap_or(0),
-            split: read.is_some() || total.is_some(),
-            has_input: input.is_some(),
         }
     }
 
@@ -164,30 +160,7 @@ impl Usage {
         ])
     }
 
-    /// tokscale `merge_claude_duplicate`: per-field max, except that `input`
-    /// is only comparable between records that both (or neither) report the
-    /// cache split; otherwise the split-reporting side wins outright.
-    fn merge(&mut self, o: &Usage) {
-        match (o.split, self.split) {
-            (true, false) => {
-                if o.has_input {
-                    self.input = o.input;
-                }
-            }
-            (false, true) => {}
-            _ => self.input = self.input.max(o.input),
-        }
-        self.output = self.output.max(o.output);
-        self.cache_read = self.cache_read.max(o.cache_read);
-        self.cache_write = self.cache_write.max(o.cache_write);
-        self.cache_write_1h = self.cache_write_1h.max(o.cache_write_1h);
-        self.split |= o.split;
-        self.has_input |= o.has_input;
-    }
-
     fn tokens(&self) -> TokenBreakdown {
-        // The 1h bucket is part of the cache-write total; clamp after merging
-        // (a partial record can carry the split before the total).
         let w1h = self.cache_write_1h.min(self.cache_write);
         TokenBreakdown {
             input: self.input,
@@ -200,13 +173,41 @@ impl Usage {
     }
 }
 
+/// Merge two records of the same call with exactly the store's rule for
+/// duplicate rows: per-field max, except cache writes, which are split-aware
+/// (`total = max(totals)`, `1h = max(1h)`, `5m = total - 1h`).
+///
+/// Using the store's rule here (rather than tokscale's
+/// `merge_claude_duplicate`) makes the result independent of where a stream
+/// is split between parses: merging records in one pass, or merging the
+/// rows of several resumed parses in the store, gives the same row. The rule
+/// is associative and commutative.
+///
+/// Unlike tokscale, `input` is a plain max even when only one record reports
+/// the prompt-cache split (tokscale lets the split-reporting side win). The
+/// store can't apply that rule across parses, and real transcripts never mix
+/// split and non-split records for one call.
+fn merge_duplicate(a: &TokenBreakdown, b: &TokenBreakdown) -> TokenBreakdown {
+    let total = |t: &TokenBreakdown| t.cache_write_5m.saturating_add(t.cache_write_1h);
+    let w_total = total(a).max(total(b));
+    let w1h = a.cache_write_1h.max(b.cache_write_1h);
+    TokenBreakdown {
+        input: a.input.max(b.input),
+        output: a.output.max(b.output),
+        reasoning: a.reasoning.max(b.reasoning),
+        cache_read: a.cache_read.max(b.cache_read),
+        cache_write_5m: w_total.saturating_sub(w1h),
+        cache_write_1h: w1h,
+    }
+}
+
 struct Pending {
     key: String,
     ts_ms: i64,
     model: String,
     session_id: Option<String>,
     cwd: Option<String>,
-    usage: Usage,
+    tokens: TokenBreakdown,
 }
 
 struct FileState {
@@ -280,7 +281,7 @@ impl FileState {
 
         let parent = if let Some(&i) = self.index.get(&key) {
             let p = &mut self.pending[i];
-            p.usage.merge(&usage);
+            p.tokens = merge_duplicate(&p.tokens, &usage.tokens());
             if let Some(ts) = ts {
                 p.ts_ms = p.ts_ms.min(ts);
             }
@@ -301,7 +302,7 @@ impl FileState {
                 model,
                 session_id: line.session_id.clone().or(self.fallback_session.clone()),
                 cwd: line.cwd.clone(),
-                usage,
+                tokens: usage.tokens(),
             });
             self.pending.len() - 1
         };
@@ -325,7 +326,8 @@ impl FileState {
                 }
                 let adv_key = format!("{key}:advisor:{n}");
                 if let Some(&i) = self.index.get(&adv_key) {
-                    self.pending[i].usage.merge(&adv_usage);
+                    let p = &mut self.pending[i];
+                    p.tokens = merge_duplicate(&p.tokens, &adv_usage.tokens());
                     continue;
                 }
                 let p = &self.pending[parent];
@@ -335,7 +337,7 @@ impl FileState {
                     model: model.to_string(),
                     session_id: p.session_id.clone(),
                     cwd: p.cwd.clone(),
-                    usage: adv_usage,
+                    tokens: adv_usage.tokens(),
                 };
                 self.index.insert(adv_key, self.pending.len());
                 self.pending.push(adv);
@@ -353,7 +355,7 @@ impl FileState {
                 model: p.model,
                 session_id: p.session_id,
                 cwd: p.cwd,
-                tokens: p.usage.tokens(),
+                tokens: p.tokens,
             })
             .filter(|e| !e.tokens.is_zero())
             .collect()
@@ -535,6 +537,89 @@ mod tests {
         );
     }
 
+    /// Streaming duplicates in every shape the merge has to handle: the
+    /// cache split before the total, the total before the split, an earlier
+    /// timestamp on a later line, advisor iterations growing, a stale resumed
+    /// copy with lower counts, and a call whose records disagree on whether
+    /// they report the prompt-cache split.
+    const STREAM: &[&str] = &[
+        r#"{"type":"user","timestamp":"2026-11-01T10:00:00Z","sessionId":"s","message":{"content":"[scrubbed]"}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:02Z","sessionId":"s","requestId":"ra","message":{"id":"ma","model":"claude-opus-4-5","usage":{"input_tokens":3,"cache_creation_input_tokens":500,"cache_read_input_tokens":1000,"output_tokens":1}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:01Z","sessionId":"s","requestId":"ra","message":{"id":"ma","model":"claude-opus-4-5","usage":{"input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300},"output_tokens":40}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:04Z","sessionId":"s","requestId":"rb","message":{"id":"mb","model":"claude-haiku-4-5","usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":2}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:05Z","sessionId":"s","requestId":"ra","message":{"id":"ma","model":"claude-opus-4-5","usage":{"input_tokens":3,"cache_creation_input_tokens":500,"cache_read_input_tokens":1000,"cache_creation":{"ephemeral_5m_input_tokens":200,"ephemeral_1h_input_tokens":300},"output_tokens":90}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:06Z","sessionId":"s","requestId":"rb","message":{"id":"mb","model":"claude-haiku-4-5","usage":{"input_tokens":5,"cache_creation_input_tokens":700,"cache_read_input_tokens":0,"output_tokens":20}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:07Z","sessionId":"s","requestId":"rc","message":{"id":"mc","model":"claude-opus-4-5","usage":{"input_tokens":2,"cache_read_input_tokens":50,"output_tokens":3,"iterations":[{"type":"advisor_message","model":"claude-opus-4-6","input_tokens":70,"output_tokens":1,"cache_creation":{"ephemeral_1h_input_tokens":40}}]}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:08Z","sessionId":"s","requestId":"rc","message":{"id":"mc","model":"claude-opus-4-5","usage":{"input_tokens":2,"cache_read_input_tokens":50,"output_tokens":30,"iterations":[{"type":"advisor_message","model":"claude-opus-4-6","input_tokens":70,"output_tokens":8,"cache_creation_input_tokens":100}]}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:09Z","sessionId":"s","requestId":"rd","message":{"id":"md","model":"claude-sonnet-4-5","usage":{"input_tokens":50,"output_tokens":4}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:10Z","sessionId":"s","requestId":"rd","message":{"id":"md","model":"claude-sonnet-4-5","usage":{"input_tokens":10,"cache_read_input_tokens":40,"output_tokens":6}}}"#,
+        r#"{"type":"assistant","timestamp":"2026-11-01T10:00:11Z","sessionId":"s","requestId":"ra","message":{"id":"ma","model":"claude-opus-4-5","usage":{"input_tokens":3,"cache_creation_input_tokens":500,"output_tokens":5}}}"#,
+    ];
+
+    fn write_stream(path: &Path, lines: &[&str]) {
+        let mut body = String::new();
+        for l in lines {
+            body.push_str(l);
+            body.push('\n');
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn merge_matches_the_store_rule_at_every_split_point() {
+        use crate::sources::util::store_merge;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        write_stream(&path, STREAM);
+        let single = parse_all(&path);
+        let single_rows = store_merge(&single.events);
+        // One pass already yields one event per key.
+        assert_eq!(single_rows.len(), single.events.len());
+
+        for k in 0..=STREAM.len() {
+            // Two passes: [0..k], then [k..] resumed from the first.
+            write_stream(&path, &STREAM[..k]);
+            let first = parse_all(&path);
+            write_stream(&path, STREAM);
+            let second = ClaudeParser.parse(&path, Some(&first.resume)).unwrap();
+            let rows = store_merge(first.events.iter().chain(&second.events));
+            assert_eq!(rows, single_rows, "split before line {k}");
+
+            // Same split as two separate files (a resumed session's copy).
+            let other = dir.path().join("t.jsonl");
+            write_stream(&other, &STREAM[k..]);
+            let copy = parse_all(&other);
+            let rows = store_merge(first.events.iter().chain(&copy.events));
+            assert_eq!(rows.len(), single_rows.len(), "split before line {k}");
+            for (key, row) in &rows {
+                assert_eq!(row.tokens, single_rows[key].tokens, "{key} at {k}");
+                assert_eq!(row.ts_ms, single_rows[key].ts_ms, "{key} at {k}");
+            }
+        }
+
+        let ev = by_key(&single.events);
+        let tb = |i, o, cr, w5, w1| TokenBreakdown {
+            input: i,
+            output: o,
+            reasoning: 0,
+            cache_read: cr,
+            cache_write_5m: w5,
+            cache_write_1h: w1,
+        };
+        // Split from one record, total from another: 1h survives.
+        assert_eq!(ev["ma:ra"].tokens, tb(3, 90, 1000, 200, 300));
+        assert_eq!(
+            ev["ma:ra"].ts_ms,
+            parse_rfc3339_ms("2026-11-01T10:00:01Z").unwrap()
+        );
+        assert_eq!(ev["mb:rb"].tokens, tb(5, 20, 0, 700, 0));
+        assert_eq!(ev["mc:rc"].tokens, tb(2, 30, 50, 0, 0));
+        assert_eq!(ev["mc:rc:advisor:0"].tokens, tb(70, 8, 0, 60, 40));
+        // `input` is a plain max, like the store, even though only the
+        // second record reports the cache split (tokscale would take 10).
+        assert_eq!(ev["md:rd"].tokens, tb(50, 6, 40, 0, 0));
+    }
+
     #[test]
     fn absurd_counts_are_skipped_not_saturated() {
         let dir = tempfile::tempdir().unwrap();
@@ -581,23 +666,17 @@ mod tests {
     fn real_claude_summary() {
         let parser = ClaudeParser;
         let env = Env::from_process();
-        let mut all: HashMap<String, UsageEvent> = HashMap::new();
+        let mut events = Vec::new();
         let (mut files, mut skipped) = (0, 0);
         for root in parser.roots(&env) {
             for f in parser.discover_files(&root) {
                 files += 1;
                 let out = parser.parse(&f, None).unwrap();
                 skipped += out.skipped;
-                for e in out.events {
-                    all.entry(e.dedup_key.clone())
-                        .and_modify(|x| {
-                            x.tokens = x.tokens.merge_max(&e.tokens);
-                            x.ts_ms = x.ts_ms.min(e.ts_ms);
-                        })
-                        .or_insert(e);
-                }
+                events.extend(out.events);
             }
         }
+        let all = crate::sources::util::store_merge(&events);
         println!("files={files} skipped={skipped} events={}", all.len());
         crate::sources::util::print_monthly(all.values());
     }
