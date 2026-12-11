@@ -5,6 +5,7 @@
 
 pub mod claude;
 pub mod codex;
+pub mod protobuf;
 mod util;
 
 use crate::parser::SourceParser;
