@@ -11,7 +11,8 @@ Status: draft for review · 2026-12-09
 | Topic | Decision |
 |---|---|
 | Data source | **Local logs only.** No OAuth, no Keychain, no network calls to providers. This avoids CodexBar's "Claude OAuth token expired" class of bugs entirely. |
-| History | Our SQLite DB is the **permanent archive**. Claude Code deletes transcripts after `cleanupPeriodDays` (default 30), so we ingest early and never delete. Codex `.jsonl.zst` archives are read so history goes back to the first Codex session (May 2026 on this machine). |
+| History | Events are kept **forever**, even after the tool deletes its logs (Claude Code deletes transcripts after `cleanupPeriodDays`, default 30). We never ask the user to change that setting. Codex `.jsonl.zst` archives are read so history goes back to the first Codex session (May 2026 on this machine). |
+| Archive | History must survive losing the Mac. The local DB is a **working copy**; the durable copy is the **archive** (§4.1), written to a user-chosen destination. Default and preferred: **iCloud Drive**. Also: any folder; later: a web service. Each Mac writes only its own files, and a chat moved between Macs counts once. |
 | Core | Our own lean Rust crates. Parsing, dedupe and pricing rules are **ported from tokscale** (MIT, with attribution) rather than depending on `tokscale-core`. |
 | FFI | **UniFFI** (a C ABI underneath, with generated Swift bindings), shipped as an XCFramework. |
 | Accounts | One per tool, auto-detected. Sidebar = Overall + one row per provider. No custom paths. |
@@ -146,9 +147,78 @@ CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);   -- schema_version, last_
   - **JSONL:** an unchanged size and mtime means skip. If the file grew and the inode is the same, read from `byte_offset`. If it shrank, the inode changed, or `parser_version` was bumped, reparse the whole file; dedupe makes that safe.
   - **`.zst` archives:** immutable, so they're parsed once.
   - **Antigravity `.db`:** reparsed whenever the mtime of the db or its `-wal` changes. Each file is small.
-- **Archive semantics:** when a source file disappears, its events stay.
+- **Archive semantics:** when a source file disappears, its events stay. Nothing except the explicit "Delete stored data" (§9.5) removes rows; `rebuild_source` only replaces rows whose origin file is still on disk (§4.1).
 - **Price updates:** when prices change, recompute `cost_usd` where `price_version` is older. This is cheap at the expected scale (~10⁵ events per year).
 - **Time bucketing:** done at query time using the current timezone and rollover hour. Timestamps are stored in UTC.
+
+### 4.1 Archive (durable history)
+
+The local DB is a cache that can be rebuilt; the archive is what makes history survive a lost, wiped or replaced Mac. It is also how several Macs see one combined history.
+
+**Destinations.** One `ArchiveSink` is active at a time:
+
+| Destination | Location | Notes |
+|---|---|---|
+| **iCloud Drive** (default) | `~/Library/Mobile Documents/com~apple~CloudDocs/AgentBar/` | A plain folder in the user's iCloud Drive. Works for a non-sandboxed personal build without an iCloud entitlement or provisioning profile. Unavailable if iCloud Drive is off. |
+| **Folder** | any folder the user picks | External disk, NAS, Dropbox, Syncthing… Same layout as iCloud. |
+| **Web service** (later) | HTTPS object store | Same files as objects; client-side encrypted before upload. Not in v1, but the sink interface is shaped for it. |
+| **This Mac only** | none | Allowed, with a persistent warning that history is lost with the Mac. |
+
+The sink is a small blob interface so all four look the same to the core:
+
+```rust
+trait ArchiveSink: Send + Sync {
+    fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>>;     // key, size, modified, etag
+    fn get(&self, key: &str, dest: &Path) -> Result<GetOutcome>;  // Downloaded | NotLocal (iCloud placeholder)
+    fn put_atomic(&self, key: &str, src: &Path) -> Result<()>;    // readers never see a partial file
+}
+```
+
+**Layout.** Snapshot files, never a live database (SQLite in a synced folder corrupts):
+
+```
+AgentBar/
+  archive.json                        {"format": 1}
+  machines/<machine_id>/
+    machine.json                      name, hardware model, first/last push, app version
+    events-2026-11.sqlite             closed month: written once, then never changes
+    events-2026-12.sqlite             current month: replaced on each push
+```
+
+- Each snapshot is a small SQLite file holding that machine's `usage_event` rows for the month (tokens, model, timestamp, session, project, dedup key, parser version). No costs (recomputed from prices), no cursors.
+- Written with `VACUUM INTO` a temp name in the same folder, then an atomic rename. Imports copy the file to a temp path before opening it.
+- **Monthly** keeps files small (≈1–5 MB) and means closed months stop generating sync traffic.
+- **Per-machine folders** mean each file has exactly one writer, so iCloud never has a conflict to resolve.
+
+**Machine identity.** A random `machine_id` (UUID) is created on first launch and stored in `setting`. A restored or replacement Mac gets a new id; the old machine's folder stays and is imported read-only.
+
+**Push.** After an ingest that changed rows (debounced to at most every 15 minutes), on quit, and on "Back up now". Only months with changes are rewritten (`archive_dirty_month` table). A machine exports only the rows it ingested from its own logs (`origin_machine = self`), never rows it imported.
+
+**Pull.** At launch, hourly, and when the destination changes on disk: for every machine folder, import snapshot files whose size or modified time differ from `archive_file`. Rows go through the normal store merge (§4 upsert rules), so re-importing is harmless.
+
+**Cross-Mac dedupe.** Dedup keys are global, not per machine: Claude `message.id:requestId`, Codex `session_id:total_tokens`, Antigravity response id. A chat that was moved or synced to another Mac produces the same keys there, so it is stored once. `origin_machine` is the machine that archived the row first (ties broken by smallest `machine_id`), used for a per-Mac breakdown and for deciding who exports it.
+
+**Restore.** If the local DB is empty and the destination holds an archive, onboarding offers "Restore history (N Macs, since May 2026)" and imports everything before the first scan of local logs. The same applies after the local DB is deleted on an existing Mac.
+
+**iCloud specifics.** With "Optimize Mac Storage", files can be evicted to `.icloud` placeholders. `get` reports `NotLocal`; the app asks the system to download them (`FileManager.startDownloadingUbiquitousItem`) and the next pull retries. Pushes don't depend on download state.
+
+**Rebuild without loss.** Locally ingested events record `origin_file` (a hash of the log path). `rebuild_source` deletes only rows whose origin file still exists, then re-ingests those files. Rows from deleted logs and rows imported from the archive are untouched.
+
+**Delete stored data** (§9.5) removes the source's rows locally and marks every month dirty so this machine's snapshots drop them on the next push. Other Macs' snapshots keep their own copies; the source is hidden there until the user deletes it on each Mac.
+
+**Health.** `setting` records `archive.last_push_ms`, `archive.last_pull_ms` and the last error. The app warns (§9.6) when the destination is unavailable, when the last successful push is more than 7 days old, or when the last ingest was more than 25 days ago (Claude may have deleted logs AgentBar never saw).
+
+**Privacy.** Snapshots hold token counts, model names, timestamps, session ids and project paths; never prompts or outputs. The web-service sink will encrypt client-side with a key the service never sees.
+
+Schema additions:
+
+```sql
+ALTER TABLE usage_event ADD COLUMN origin_machine TEXT;  -- NULL until first push
+ALTER TABLE usage_event ADD COLUMN origin_file TEXT;     -- hash of the log path; NULL for imported rows
+CREATE TABLE archive_file (key TEXT PRIMARY KEY, machine_id TEXT NOT NULL,
+  month TEXT NOT NULL, size INTEGER, modified_ms INTEGER, imported_at INTEGER);
+CREATE TABLE archive_dirty_month (month TEXT PRIMARY KEY);   -- 'YYYY-MM' (UTC)
+```
 
 ---
 
@@ -237,6 +307,7 @@ The CLI uses the same core and the same DB by default (`--db PATH`). It runs ing
 | `agentbar heatmap [--year YYYY]` | GitHub-style contribution grid with Unicode blocks and ANSI colors |
 | `agentbar sources` | detected roots, file counts, oldest and newest event per source |
 | `agentbar ingest --full` | rebuild from scratch, keeping archived events from vanished files |
+| `agentbar archive status\|push\|pull [--dest PATH]` | destination, machines found, last push/pull, dirty months; push or pull now |
 
 Crates: `clap`, `comfy-table`, `owo-colors`.
 
@@ -282,10 +353,11 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
      - It's a custom SwiftUI `Canvas`.
   5. **Projects:** a sortable table of projects with $, tokens, sessions, last active, and an inline share bar. It uses the range picker.
 - **Empty state:** "No usage found yet." It lists detected roots and their status.
-- **Retention tip:** if Claude history is shorter than 30 days, show a dismissible note suggesting `"cleanupPeriodDays": 3650` in `~/.claude/settings.json`. Suggest only; never edit it.
+- **Archive notices** (replace the earlier Claude retention tip): see §9.6.
 
 ### 9.4 Settings
 - Day rollover hour (0–23, default 4)
+- Archive destination and status (see §9.6)
 - Sources: enable, disable or rename each (see §9.5)
 - Launch at login
 - Price refresh on/off, last refreshed
@@ -301,6 +373,20 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
   - A **"Delete stored data"** button next to a disabled source removes its rows from the DB. It asks for confirmation, because data whose logs have since been deleted can't be recovered.
 - **Newly installed tools:** if a source appears later (e.g. the user installs Codex), the app notes "New source detected" in the sidebar footer, and the source is not tracked until the user turns it on.
 - **CLI:** honors the same `source.enabled` flags. `agentbar sources --enable/--disable ID` changes them.
+
+### 9.6 Archive destination
+- **Onboarding:** after the sources sheet, "Where should AgentBar keep your history?"
+  - **iCloud Drive (Recommended)**, preselected. Greyed out with an explanation if iCloud Drive is off.
+  - **Choose a folder…**
+  - **Web service**: shown disabled as "Coming later".
+  - **Only on this Mac**: allowed; explains that history is lost with the Mac.
+  - If the chosen destination already holds an archive, offer **Restore history** (§4.1).
+- **Settings → Archive:** the same choice, plus last backup time, the Macs found in the archive, "Back up now", and "Show in Finder". Changing the destination copies the existing files to the new one before switching.
+- **Notices in the window** (dismissible until the condition changes):
+  - destination unavailable (iCloud signed out, folder missing or read-only)
+  - no successful backup for 7+ days
+  - "Only on this Mac" is selected
+  - AgentBar hadn't scanned for 25+ days, so some Claude history may be missing
 
 ---
 
@@ -324,10 +410,13 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
 2. **M2 Antigravity:** protobuf reader and parser port, plus the heatmap CLI.
 3. **M3 FFI + app shell:** XCFramework, status item ring, window lifecycle, sidebar and toolbar, FSEvents ingest.
 4. **M4 Charts:** cards, weekday, weekly, heatmap, projects.
-5. **M5 Polish:** settings, launch at login, models.dev refresh, empty states, retention tip.
+5. **M5 Polish:** settings, launch at login, models.dev refresh, empty states.
+6. **M6 Archive:** iCloud Drive and folder destinations, monthly per-machine snapshots, restore, cross-Mac dedupe, onboarding and settings (§4.1, §9.6). Web-service sink later.
 
 ## 12. Open items (non-blocking)
 - App name: "AgentBar" is a placeholder taken from the folder name.
 - Ring color: a single Activity-style gradient is proposed. A per-provider tint option could come later.
 - Intel (x86_64) build: skipped for now.
+- iCloud: a plain iCloud Drive folder is used because it needs no entitlement. If the app is ever signed and distributed, switch to an app ubiquity container (`iCloud.com.kurtbuilds.AgentBar`).
+- Web-service archive: hosting, auth and encryption design.
 - Live quota (5h/weekly %) is a possible v2. It would read Keychain or auth files read-only and never refresh tokens.
