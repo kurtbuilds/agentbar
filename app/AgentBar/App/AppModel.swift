@@ -480,6 +480,56 @@ final class AppModel {
         return await task.value
     }
 
+    // MARK: - Prices (SPEC §5)
+
+    static let priceRefreshInterval: TimeInterval = 24 * 3600
+
+    /// Whether the daily models.dev refresh is due.
+    func priceRefreshDue(now: Date = Date()) -> Bool {
+        guard settings.priceRefreshEnabled else { return false }
+        guard let last = settings.lastPriceRefresh else { return true }
+        return now.timeIntervalSince(last) >= Self.priceRefreshInterval
+    }
+
+    /// Downloads models.dev and applies it if the daily refresh is due. Failures are silent:
+    /// the current (or bundled) prices simply stay. A successful download is cached at `cache`.
+    ///
+    /// - Returns: whether prices changed.
+    @discardableResult
+    func refreshPricesIfDue(
+        now: Date = Date(), cache: URL? = nil, fetch: @escaping @Sendable () async throws -> Data
+    ) async -> Bool {
+        guard !showOnboarding, priceRefreshDue(now: now) else { return false }
+        let provider = self.provider
+        let changed: Bool? = await serialized {
+            do {
+                let json = try await fetch()
+                let changed = try await provider.applyModelsDev(json)
+                if let cache {
+                    try? FileManager.default.createDirectory(
+                        at: cache.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    try? json.write(to: cache, options: .atomic)
+                }
+                return changed
+            } catch {
+                return nil
+            }
+        }
+        guard let changed else { return false }
+        await loadSettings()
+        if changed { await invalidate(.dataChanged) }
+        return changed
+    }
+
+    /// Fetches `https://models.dev/api.json`.
+    nonisolated static func fetchModelsDev() async throws -> Data {
+        var request = URLRequest(url: URL(string: "https://models.dev/api.json")!, timeoutInterval: 30)
+        request.setValue("AgentBar", forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        return data
+    }
+
     func clearError() { lastError = nil }
 
     /// Shows an error that didn't come from a model operation (e.g. opening the database).

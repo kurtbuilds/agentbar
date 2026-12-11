@@ -324,3 +324,19 @@ fn background_push_is_busy_while_another_process_ingests() {
     lock.unlock().unwrap();
     assert!(fx.core.archive_push(root, false).unwrap().rows_exported > 0);
 }
+
+#[test]
+fn price_refresh_records_time_and_rejects_bad_data() {
+    let fx = Fx::new();
+    assert!(fx.core.settings().unwrap().last_price_refresh_ms.is_none());
+    let json =
+        r#"{"anthropic": {"models": {"claude-test-9": {"cost": {"input": 1, "output": 2}}}}}"#;
+    let r = fx.core.refresh_prices(json.into()).unwrap();
+    assert!(r.changed && r.models > 1);
+    assert!(!fx.core.refresh_prices(json.into()).unwrap().changed);
+    assert!(fx.core.settings().unwrap().last_price_refresh_ms.is_some());
+    assert!(matches!(
+        fx.core.refresh_prices("<html>".into()),
+        Err(CoreError::Failed { .. })
+    ));
+}

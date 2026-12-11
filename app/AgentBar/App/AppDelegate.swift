@@ -29,6 +29,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var minuteTimer: Timer?
     /// FSEvents + 5-minute ingest triggers; only with the real core.
     private var scheduler: IngestScheduler?
+    private var priceTimer: Timer?
     private let rustProvider: RustUsageProvider?
 
     override init() {
@@ -115,7 +116,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 await model.refresh()
             }
             scheduler?.start()
+            if rustProvider != nil { await startPriceRefresh() }
         }
+    }
+
+    /// models.dev prices: checked now and hourly; the refresh itself runs at most once a day.
+    private func startPriceRefresh() async {
+        await refreshPricesIfDue()
+        priceTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.refreshPricesIfDue() }
+        }
+    }
+
+    private func refreshPricesIfDue() async {
+        await model.refreshPricesIfDue(cache: AppPaths.current.modelsDevCache, fetch: AppModel.fetchModelsDev)
     }
 
     /// Watches the enabled sources' folders again whenever the set of enabled sources changes.

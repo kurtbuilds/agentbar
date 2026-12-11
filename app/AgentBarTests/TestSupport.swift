@@ -106,6 +106,10 @@ actor ScriptedProvider: UsageProvider {
     }
 
     func settings() async throws -> AppSettings { try await base.settings() }
+    func applyModelsDev(_ json: Data) async throws -> Bool {
+        archiveCalls.append("prices")
+        return try await base.applyModelsDev(json)
+    }
 
     struct WriteFailed: Error {}
 

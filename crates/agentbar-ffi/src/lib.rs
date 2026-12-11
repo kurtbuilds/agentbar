@@ -354,6 +354,20 @@ impl AgentBarCore {
         Ok(writer.ingest()?.into())
     }
 
+    /// Apply a downloaded models.dev `api.json` (SPEC §5): merged over the
+    /// active and bundled tables, stored costs recomputed if prices changed.
+    /// Invalid data changes nothing and is an error.
+    pub fn refresh_prices(&self, models_dev_json: String) -> Result<CorePriceRefresh> {
+        use agentbar_core::pricing::PriceRefreshError;
+        match self.writer().apply_models_dev(&models_dev_json) {
+            Ok(r) => Ok(r.into()),
+            Err(PriceRefreshError::Ingest(e)) => Err(e.into()),
+            Err(e) => Err(CoreError::Failed {
+                message: e.to_string(),
+            }),
+        }
+    }
+
     /// Delete a source's stored events (SPEC §9.5). Returns the rows deleted.
     pub fn delete_source_data(&self, source: CoreSource) -> Result<u64> {
         Ok(self.writer().delete_source_data(source.into())?)
