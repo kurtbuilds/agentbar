@@ -20,6 +20,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var mainWindow: NSWindow?
     private var settingsWindow: NSWindow?
+    private var galleryWindow: NSWindow?
+    private var minuteTimer: Timer?
 
     override init() {
         let scenario = MockScenario.fromEnvironment()
@@ -31,7 +33,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         NSApp.mainMenu = MainMenu.build(target: self)
         setUpStatusItem()
+        observeGauge()
         Task { await model.reload() }
+        // Redraw once a minute: time-of-day mode advances and the logical day rolls over.
+        minuteTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.model.reloadGauge() }
+        }
 
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
@@ -40,6 +47,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             || UserDefaults.standard.bool(forKey: "AgentBarOpenWindow")
         {
             showMainWindow(nil)
+        }
+        if UserDefaults.standard.bool(forKey: "AgentBarRingGallery") {
+            showRingGallery()
         }
     }
 
@@ -53,13 +63,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setUpStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = statusItem.button else { return }
-        let image = NSImage(systemSymbolName: "circle.dashed", accessibilityDescription: "AgentBar")
-        image?.isTemplate = true
-        button.image = image
+        button.image = RingRenderer.image(fill: 0)
+        button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(statusItemClicked(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         button.toolTip = "AgentBar"
+    }
+
+    /// Re-renders the ring and tooltip whenever the gauge changes.
+    private func observeGauge() {
+        withObservationTracking {
+            updateStatusItem()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeGauge() }
+        }
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem?.button else { return }
+        let gauge = model.gauge
+        button.image = RingRenderer.image(fill: gauge?.fill ?? 0)
+        button.toolTip = GaugeText.tooltip(gauge)
+        button.setAccessibilityLabel("AgentBar: " + GaugeText.tooltip(gauge))
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -127,6 +153,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return window
     }
 
+    private func showRingGallery() {
+        let window = galleryWindow ?? NSWindow(contentViewController: NSHostingController(rootView: RingGallery()))
+        window.title = "Ring Gallery"
+        window.isReleasedWhenClosed = false
+        galleryWindow = window
+        present(window)
+    }
+
     private func makeSettingsWindow() -> NSWindow {
         let hosting = NSHostingController(rootView: SettingsView().environment(model))
         hosting.sizingOptions = [.preferredContentSize]
@@ -142,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Drops back to menu-bar-only once the last of our windows closes.
     @objc private func windowWillClose(_ note: Notification) {
         guard let closing = note.object as? NSWindow else { return }
-        let ours = [mainWindow, settingsWindow].compactMap { $0 }
+        let ours = [mainWindow, settingsWindow, galleryWindow].compactMap { $0 }
         guard ours.contains(closing) else { return }
         let stillOpen = ours.contains { $0 !== closing && $0.isVisible }
         if !stillOpen {
