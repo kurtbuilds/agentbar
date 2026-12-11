@@ -13,8 +13,19 @@
 //! long context per request: when a request's prompt
 //! (`input + cache_read + cache_write`) exceeds the tier size, every token of
 //! that request is billed at the tier's rates.
+//!
+//! A model id ending in [`PRIORITY_SUFFIX`] (Codex calls on OpenAI's
+//! priority service tier) is priced as the base model times
+//! [`PRIORITY_MULTIPLIER`], long-context tier included, like tokscale.
 
 mod resolve;
+
+/// Appended by parsers to the model id of a call made on the priority
+/// service tier, e.g. `gpt-5.5 (priority)`.
+pub const PRIORITY_SUFFIX: &str = " (priority)";
+
+/// Priority processing costs twice the standard rate.
+pub const PRIORITY_MULTIPLIER: f64 = 2.0;
 
 use crate::model::TokenBreakdown;
 use serde::Deserialize;
@@ -26,7 +37,7 @@ pub const BUNDLED_MODELS_DEV: &str = include_str!("../../data/models-dev.json");
 
 /// Bump when resolution or the cost formula changes, so stored costs are
 /// recomputed even if the price data is unchanged.
-const ALGORITHM_VERSION: u64 = 2;
+const ALGORITHM_VERSION: u64 = 3;
 
 const PROVIDERS: [Provider; 3] = [Provider::Anthropic, Provider::OpenAi, Provider::Google];
 
@@ -304,8 +315,10 @@ impl Pricing {
         self.models.is_empty()
     }
 
-    /// The pricing key `model` resolves to, or `None` if unknown.
+    /// The pricing key `model` resolves to, or `None` if unknown. A
+    /// [`PRIORITY_SUFFIX`] is ignored: the key is the base model's.
     pub fn resolve(&self, model: &str) -> Option<String> {
+        let model = model.strip_suffix(PRIORITY_SUFFIX).unwrap_or(model);
         let mut cache = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
         cache
             .entry(model.to_string())
@@ -313,13 +326,19 @@ impl Pricing {
             .clone()
     }
 
+    /// The base model's rates; see [`Pricing::cost`] for the priority tier.
     pub fn price(&self, model: &str) -> Option<&ModelPrice> {
         self.models.get(&self.resolve(model)?)
     }
 
     /// Estimated USD cost of one request; `None` for unknown models.
     pub fn cost(&self, model: &str, tokens: &TokenBreakdown) -> Option<f64> {
-        Some(self.price(model)?.cost(tokens))
+        let multiplier = if model.ends_with(PRIORITY_SUFFIX) {
+            PRIORITY_MULTIPLIER
+        } else {
+            1.0
+        };
+        Some(self.price(model)?.cost(tokens) * multiplier)
     }
 }
 

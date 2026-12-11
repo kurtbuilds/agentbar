@@ -91,6 +91,22 @@ fn non_anthropic_cache_writes_bill_as_input() {
 }
 
 #[test]
+fn priority_tier_doubles_the_base_price() {
+    let p = test_pricing();
+    let small = tb(100_000, 1000, 0, 0, 0, 0);
+    let base = p.cost("gpt-9.5", &small).unwrap();
+    close(p.cost("gpt-9.5 (priority)", &small).unwrap(), 2.0 * base);
+    // On top of the long-context tier.
+    let over = tb(200_001, 1000, 0, 72_000, 0, 0);
+    close(
+        p.cost("gpt-9.5 (priority)", &over).unwrap(),
+        2.0 * p.cost("gpt-9.5", &over).unwrap(),
+    );
+    assert_eq!(p.resolve("gpt-9.5 (priority)"), p.resolve("gpt-9.5"));
+    assert_eq!(p.cost("nope (priority)", &small), None);
+}
+
+#[test]
 fn long_context_tier_is_request_wide() {
     let p = test_pricing();
     // Prompt exactly at the boundary: base rates.

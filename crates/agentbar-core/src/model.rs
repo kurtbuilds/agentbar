@@ -141,6 +141,8 @@ pub struct UsageEvent {
     pub ts_ms: i64,
     /// Provider model id as logged (e.g. `claude-opus-4-5-20251101`,
     /// `gpt-5-codex`, `gemini-4-neon`). Pricing aliases are resolved later.
+    /// One exception: calls on the priority service tier carry
+    /// [`crate::pricing::PRIORITY_SUFFIX`] (e.g. `gpt-5.5 (priority)`).
     pub model: String,
     pub session_id: Option<String>,
     /// Working directory of the session, if known. Project attribution
