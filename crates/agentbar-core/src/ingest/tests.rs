@@ -978,3 +978,48 @@ fn reader_sees_ingested_data() {
     let total = crate::store::Queries::totals(&reader, &[SourceKind::Claude], 0, i64::MAX).unwrap();
     assert_eq!((total.events, total.tokens.input), (1, 5));
 }
+
+#[test]
+fn a_late_ingest_records_a_scan_gap() {
+    let fx = Fixture::new();
+    let e = fx.engine();
+    e.ingest().unwrap();
+    let first = e.last_ingest_ms().unwrap().unwrap();
+    assert_eq!(e.scan_gap(first).unwrap(), None);
+    // A short pause is no gap.
+    e.store()
+        .set_meta(
+            meta_keys::LAST_INGEST,
+            &(first - 24 * 86_400_000).to_string(),
+        )
+        .unwrap();
+    e.ingest().unwrap();
+    assert_eq!(e.scan_gap(now_ms()).unwrap(), None);
+    // 26 days without an ingest.
+    let before = e.last_ingest_ms().unwrap().unwrap() - 26 * 86_400_000;
+    e.store()
+        .set_meta(meta_keys::LAST_INGEST, &before.to_string())
+        .unwrap();
+    e.ingest().unwrap();
+    let end = e.last_ingest_ms().unwrap().unwrap();
+    assert_eq!(e.scan_gap(end).unwrap(), Some((before, end)));
+    // Later ingests keep it; it is reported for 30 days after it ended.
+    e.ingest().unwrap();
+    assert_eq!(
+        e.scan_gap(end + 29 * 86_400_000).unwrap(),
+        Some((before, end))
+    );
+    assert_eq!(e.scan_gap(end + 30 * 86_400_000).unwrap(), None);
+}
+
+#[test]
+fn quick_detection_does_not_count_files() {
+    let fx = Fixture::new();
+    write(&fx.file("a.jsonl"), "k1 1000 5\n");
+    let e = fx.engine();
+    let d = e.detected_sources_with(false).unwrap();
+    assert!(d[0].is_detected());
+    assert!(d[0].detected_at.is_some());
+    assert_eq!(d[0].file_count(), 0);
+    assert_eq!(e.detected_sources().unwrap()[0].file_count(), 1);
+}

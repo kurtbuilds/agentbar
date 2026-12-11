@@ -27,6 +27,11 @@ jobs:
             app:
               - 'app/**'
               - '.github/workflows/ci.yml'
+              # The app links the Rust core through the FFI crate.
+              - 'crates/agentbar-core/**'
+              - 'crates/agentbar-ffi/**'
+              - 'Cargo.lock'
+              - 'scripts/build-xcframework.sh'
 
   # The core crates are platform-agnostic, so they build and test on Linux.
   rust:
@@ -58,6 +63,13 @@ jobs:
           echo "Using $XCODE"
           sudo xcode-select -s "$XCODE"
           xcodebuild -version
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the Rust core (XCFramework and Swift bindings)
+        run: scripts/build-xcframework.sh release
       - run: brew install xcodegen
       - run: xcodegen generate
         working-directory: app

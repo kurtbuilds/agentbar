@@ -7,8 +7,12 @@ derived := app_dir / "build"
 default:
     @just --list
 
-# Generate the Xcode project from app/project.yml.
-gen:
+# Build the Rust core into app/AgentBarCore.xcframework plus its Swift bindings.
+core profile="release":
+    scripts/build-xcframework.sh {{profile}}
+
+# Generate the Xcode project from app/project.yml (after building the core it links).
+gen: core
     cd {{app_dir}} && xcodegen generate --quiet
 
 # Build the app (config: Debug or Release).

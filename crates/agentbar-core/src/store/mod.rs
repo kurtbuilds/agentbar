@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub use archive::{ArchiveFile, SNAPSHOT_FORMAT, Snapshot, read_snapshot};
+pub use archive::{ArchiveFile, SNAPSHOT_FORMAT, Snapshot, read_snapshot, snapshot_rows};
 pub use cursor::FileCursor;
 pub use merge::merge_tokens;
 pub use migrations::SCHEMA_VERSION;
@@ -630,7 +630,7 @@ pub(crate) fn upsert_events_in(
     Ok(changed)
 }
 
-fn get_kv(conn: &Connection, table: &str, key: &str) -> Result<Option<String>> {
+pub(crate) fn get_kv(conn: &Connection, table: &str, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row(
             &format!("SELECT value FROM {table} WHERE key = ?1"),

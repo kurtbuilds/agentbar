@@ -226,6 +226,24 @@ pub fn read_snapshot(path: &Path, machine_id: &str, month: &str, now_ms: i64) ->
     Ok(snap)
 }
 
+/// The row count a snapshot file declares (`snapshot_meta.rows`), without
+/// validating the file. For estimates such as the restore offer.
+pub fn snapshot_rows(path: &Path) -> Result<u64> {
+    let conn = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let rows: Option<String> = conn
+        .query_row(
+            "SELECT value FROM snapshot_meta WHERE key = 'rows'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    rows.and_then(|r| r.parse().ok())
+        .ok_or_else(|| corrupt("snapshot_meta has no rows"))
+}
+
 impl Store {
     /// What the last pull recorded for archive key `key`.
     pub fn archive_file(&self, key: &str) -> Result<Option<ArchiveFile>> {
