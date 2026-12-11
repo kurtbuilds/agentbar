@@ -2,6 +2,7 @@
 
 mod archive;
 mod gauge;
+mod heatmap;
 mod ingest;
 mod reports;
 mod sources;
@@ -54,6 +55,8 @@ enum Command {
     Weekly(ReportArgs),
     /// Today against the baseline, as the menu bar ring shows it
     Gauge(gauge::GaugeArgs),
+    /// GitHub-style grid of daily usage
+    Heatmap(heatmap::HeatmapArgs),
     /// Detected log roots, file counts and event ranges per source
     Sources(sources::SourcesArgs),
     /// Scan the logs now
@@ -280,6 +283,7 @@ fn run(cli: Cli, env: Env) -> Result<(), String> {
         Command::Daily(args) => reports::daily(&ctx, &args),
         Command::Weekly(args) => reports::weekly(&ctx, &args),
         Command::Gauge(args) => gauge::run(&ctx, &args),
+        Command::Heatmap(args) => heatmap::run(&ctx, &args),
         Command::Archive { .. } => unreachable!("handled above"),
     }
 }
