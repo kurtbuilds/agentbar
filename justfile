@@ -1,0 +1,39 @@
+set shell := ["bash", "-euo", "pipefail", "-c"]
+
+app_dir := "app"
+derived := app_dir / "build"
+
+# List recipes.
+default:
+    @just --list
+
+# Generate the Xcode project from app/project.yml.
+gen:
+    cd {{app_dir}} && xcodegen generate --quiet
+
+# Build the app (config: Debug or Release).
+build config="Debug": gen
+    xcodebuild -project {{app_dir}}/AgentBar.xcodeproj -scheme AgentBar \
+        -configuration {{config}} -destination 'platform=macOS' \
+        -derivedDataPath {{derived}} -quiet build
+
+# Build and launch the app (Debug). Extra args go to the app, e.g. `just run -AgentBarMock firstrun`.
+run *args: (build "Debug")
+    -pkill -x AgentBar
+    open -n {{derived}}/Build/Products/Debug/AgentBar.app --args -AgentBarOpenWindow YES {{args}}
+
+# Build Release, install AgentBar.app into /Applications and the `agentbar` CLI into ~/.cargo/bin, then launch.
+install: (build "Release")
+    -pkill -x AgentBar
+    rm -rf /Applications/AgentBar.app
+    ditto {{derived}}/Build/Products/Release/AgentBar.app /Applications/AgentBar.app
+    cargo install --quiet --locked --path crates/agentbar-cli
+    open /Applications/AgentBar.app
+    @echo "Installed /Applications/AgentBar.app and $(command -v agentbar)"
+
+# Run the Rust and app test suites.
+test: gen
+    cargo test --workspace
+    xcodebuild -project {{app_dir}}/AgentBar.xcodeproj -scheme AgentBar \
+        -configuration Debug -destination 'platform=macOS' \
+        -derivedDataPath {{derived}} -quiet test CODE_SIGNING_ALLOWED=NO
