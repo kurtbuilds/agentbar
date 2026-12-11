@@ -33,8 +33,10 @@ impl SourceParser for CodexParser {
         SourceKind::Codex
     }
 
+    /// 2: archives count records pending at EOF, record keys for confirmed
+    /// records, fork-child scope, absurd counts skipped, versioned state.
     fn parser_version(&self) -> u32 {
-        1
+        2
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
@@ -1155,7 +1157,7 @@ mod tests {
         let path = dir.path().join(format!("{ROLLOUT}.jsonl"));
 
         // Every split point, including mid-line ones.
-        for cut in (1..content.len()).step_by(97) {
+        for cut in 0..=content.len() {
             std::fs::write(&path, &content[..cut]).unwrap();
             let first = CodexParser.parse(&path, None).unwrap();
             std::fs::write(&path, &content).unwrap();
@@ -1493,7 +1495,7 @@ mod tests {
     fn real_codex_summary() {
         let parser = CodexParser;
         let env = Env::from_process();
-        let mut all: HashMap<String, UsageEvent> = HashMap::new();
+        let mut events = Vec::new();
         let (mut files, mut skipped, mut errors) = (0, 0, 0);
         for root in parser.roots(&env) {
             for f in parser.discover_files(&root) {
@@ -1501,19 +1503,13 @@ mod tests {
                 match parser.parse(&f, None) {
                     Ok(out) => {
                         skipped += out.skipped;
-                        for e in out.events {
-                            all.entry(e.dedup_key.clone())
-                                .and_modify(|x| {
-                                    x.tokens = x.tokens.merge_max(&e.tokens);
-                                    x.ts_ms = x.ts_ms.min(e.ts_ms);
-                                })
-                                .or_insert(e);
-                        }
+                        events.extend(out.events);
                     }
                     Err(_) => errors += 1,
                 }
             }
         }
+        let all = crate::sources::util::store_merge(&events);
         println!(
             "files={files} errors={errors} skipped={skipped} events={}",
             all.len()

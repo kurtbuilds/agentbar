@@ -1322,24 +1322,29 @@ fn uri_escape_keeps_paths_with_special_characters_openable() {
 fn real_antigravity_summary() {
     let parser = AntigravityParser;
     let env = Env::from_process();
-    let mut all: HashMap<String, UsageEvent> = HashMap::new();
-    let (mut files, mut errors) = (0, 0);
+    let mut events = Vec::new();
+    let (mut files, mut errors, mut skipped) = (0, 0, 0);
     let mut models: HashMap<String, u64> = HashMap::new();
     for root in parser.roots(&env) {
         for f in parser.discover_files(&root) {
             files += 1;
             match parser.parse(&f, None) {
                 Ok(out) => {
-                    for e in out.events {
+                    skipped += out.skipped;
+                    for e in &out.events {
                         *models.entry(e.model.clone()).or_default() += 1;
-                        all.entry(e.dedup_key.clone()).or_insert(e);
                     }
+                    events.extend(out.events);
                 }
                 Err(_) => errors += 1,
             }
         }
     }
-    println!("files={files} errors={errors} events={}", all.len());
+    let all = crate::sources::util::store_merge(&events);
+    println!(
+        "files={files} errors={errors} skipped={skipped} events={}",
+        all.len()
+    );
     println!("models={models:?}");
     crate::sources::util::print_monthly(all.values());
 }

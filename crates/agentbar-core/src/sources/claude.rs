@@ -30,8 +30,10 @@ impl SourceParser for ClaudeParser {
         SourceKind::Claude
     }
 
+    /// 2: duplicates merged with the store's split-aware rule, absurd counts
+    /// skipped.
     fn parser_version(&self) -> u32 {
-        1
+        2
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {

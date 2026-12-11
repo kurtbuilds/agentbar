@@ -49,8 +49,10 @@ impl SourceParser for AntigravityParser {
         SourceKind::Antigravity
     }
 
+    /// 2: birth-time fallback and neighbour-interpolated times, absurd counts
+    /// skipped, last-wins repeated scalars.
     fn parser_version(&self) -> u32 {
-        1
+        2
     }
 
     fn roots(&self, env: &Env) -> Vec<PathBuf> {
