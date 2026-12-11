@@ -1,19 +1,21 @@
 import Foundation
 
 /// The destination choices shown in onboarding and Settings → Archive, in display order.
+/// `ArchiveDestination.webService` exists in the data model but isn't offered until the
+/// web-service sink is built (SPEC §4.1).
 enum DestinationOption: String, CaseIterable, Identifiable, Sendable {
     case iCloudDrive
     case folder
-    case webService
     case thisMacOnly
 
     var id: String { rawValue }
 
-    init(_ destination: ArchiveDestination) {
+    /// `nil` for destinations that aren't offered yet.
+    init?(_ destination: ArchiveDestination) {
         switch destination {
         case .iCloudDrive: self = .iCloudDrive
         case .folder: self = .folder
-        case .webService: self = .webService
+        case .webService: return nil
         case .thisMacOnly: self = .thisMacOnly
         }
     }
@@ -22,7 +24,6 @@ enum DestinationOption: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .iCloudDrive: "iCloud Drive"
         case .folder: "Choose a folder…"
-        case .webService: "Web service"
         case .thisMacOnly: "Only on this Mac"
         }
     }
@@ -31,7 +32,6 @@ enum DestinationOption: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .iCloudDrive: "icloud"
         case .folder: "folder"
-        case .webService: "network"
         case .thisMacOnly: "desktopcomputer"
         }
     }
@@ -41,7 +41,6 @@ enum DestinationOption: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .iCloudDrive: iCloudAvailable
         case .folder, .thisMacOnly: true
-        case .webService: false
         }
     }
 
@@ -54,8 +53,6 @@ enum DestinationOption: String, CaseIterable, Identifiable, Sendable {
         case .folder:
             folderPath.map { "\(Fmt.abbreviatingHome($0)), e.g. an external disk, NAS or Dropbox." }
                 ?? "An external disk, NAS, Dropbox or Syncthing folder."
-        case .webService:
-            "Coming later."
         case .thisMacOnly:
             "Nothing is backed up. If this Mac is lost or replaced, its history is lost too."
         }
@@ -103,7 +100,7 @@ struct OnboardingFlow: Equatable, Sendable {
         return all
     }
 
-    var selectedOption: DestinationOption? { destination.map(DestinationOption.init) }
+    var selectedOption: DestinationOption? { destination.flatMap(DestinationOption.init) }
 
     /// Picks an option. Disabled options are ignored. `.folder` needs a path: without one
     /// (the open panel was cancelled and none was picked before) nothing changes.
@@ -113,7 +110,6 @@ struct OnboardingFlow: Equatable, Sendable {
         switch option {
         case .iCloudDrive: next = .iCloudDrive
         case .thisMacOnly: next = .thisMacOnly
-        case .webService: return
         case .folder:
             guard let path = path ?? folderPath else { return }
             folderPath = path

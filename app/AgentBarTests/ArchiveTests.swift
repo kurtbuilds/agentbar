@@ -320,7 +320,13 @@ struct OnboardingFlowTests {
         #expect(flow.willRestore == false)
     }
 
-    @Test("With iCloud Drive off nothing is preselected and iCloud and the web service can't be picked")
+    @Test("Onboarding offers iCloud Drive, a folder and this Mac only; not the web service yet")
+    func offeredOptions() {
+        #expect(DestinationOption.allCases == [.iCloudDrive, .folder, .thisMacOnly])
+        #expect(DestinationOption(.webService) == nil)
+    }
+
+    @Test("With iCloud Drive off nothing is preselected and iCloud can't be picked")
     func iCloudOff() {
         var flow = OnboardingFlow(iCloudAvailable: false)
         flow.sourcesLoaded(sources())
@@ -328,7 +334,6 @@ struct OnboardingFlowTests {
         #expect(flow.destination == nil)
         #expect(flow.canContinue == false)
         flow.select(.iCloudDrive)
-        flow.select(.webService)
         #expect(flow.destination == nil)
         flow.select(.thisMacOnly)
         #expect(flow.destination == .thisMacOnly)

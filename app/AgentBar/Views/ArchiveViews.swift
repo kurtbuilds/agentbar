@@ -253,7 +253,7 @@ struct ArchiveSettings: View {
         Form {
             Section {
                 DestinationPicker(
-                    selection: status.map { DestinationOption($0.destination) },
+                    selection: status.flatMap { DestinationOption($0.destination) },
                     iCloudAvailable: model.iCloudAvailable,
                     folderPath: folderPath,
                     disabled: model.archiveActivity != nil || status == nil,
@@ -376,7 +376,6 @@ struct ArchiveSettings: View {
         switch option {
         case .iCloudDrive: next = .iCloudDrive
         case .thisMacOnly: next = .thisMacOnly
-        case .webService: return
         case .folder:
             guard let path = FolderPanel.choose(startingAt: folderPath) else { return }
             folderPath = path
