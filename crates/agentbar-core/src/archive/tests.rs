@@ -432,3 +432,39 @@ fn probe_counts_other_machines_rows_without_writing() {
     let p = b.engine.archive_probe(&off).unwrap();
     assert!(!p.available && p.machines.is_empty());
 }
+
+#[test]
+fn switching_destination_copies_other_macs_and_repushes_own_history() {
+    let (_d1, old) = folder();
+    let (_d2, new) = folder();
+    let a = Mac::new();
+    let b = Mac::new();
+    a.store().upsert_events(&[ev("a1", NOV, 1)]).unwrap();
+    b.store()
+        .upsert_events(&[ev("b1", NOV, 2), ev("b2", DEC, 3)])
+        .unwrap();
+    a.push(&old).unwrap();
+    b.push(&old).unwrap();
+    // The new place already holds something of its own: it is kept.
+    std::fs::create_dir_all(new.root()).unwrap();
+    std::fs::write(new.root().join(ARCHIVE_JSON), r#"{"format": 1}"#).unwrap();
+
+    let r = copy_archive(&old, &new, &b.id()).unwrap();
+    // a's snapshot + machine.json; not b's own folder; archive.json kept.
+    assert_eq!(r.copied, 2);
+    assert_eq!(r.already_there, 1);
+    assert!(r.not_local.is_empty());
+    assert!(!new.root().join(format!("machines/{}", b.id())).exists());
+
+    assert!(b.store().dirty_months().unwrap().is_empty());
+    assert_eq!(b.store().mark_owned_months_dirty().unwrap(), 2);
+    assert_eq!(b.store().dirty_months().unwrap(), ["2023-11", "2023-12"]);
+    b.push(&new).unwrap();
+
+    // A new Mac restoring from the new place gets everyone's history.
+    let c = Mac::new();
+    let pull = c.pull(&new);
+    assert_eq!(pull.events_upserted, 3);
+    // Copying again copies nothing.
+    assert_eq!(copy_archive(&old, &new, &b.id()).unwrap().copied, 0);
+}

@@ -16,9 +16,11 @@
 //! the other machines' snapshots that changed since the last pull, and is
 //! also how history is restored into an empty database.
 
+mod copy;
 mod pull;
 mod sink;
 
+pub use copy::{CopyReport, copy_archive};
 pub use pull::{PullIssue, PullReport};
 pub use sink::{ArchiveSink, FolderSink, GetOutcome, ObjectMeta};
 

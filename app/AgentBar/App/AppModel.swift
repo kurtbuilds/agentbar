@@ -221,6 +221,9 @@ final class AppModel {
     func start(ingest: Bool = true) async {
         await loadSettings()
         showOnboarding = !settings.onboardingCompleted && !defaults.bool(forKey: "AgentBarSkipOnboarding")
+        // Push once after the first ingest in case an earlier run quit with history unsent (the
+        // core only writes the months that changed).
+        backUpPending = !showOnboarding
         await reloadAll()
         started = true
         syncDashboard()
@@ -245,7 +248,8 @@ final class AppModel {
             repeat {
                 refreshAgain = false
                 do {
-                    try await provider.refresh()
+                    let report = try await provider.refresh()
+                    if report.newEvents > 0 { backUpPending = true }
                     lastRefresh = Date()
                     lastError = nil
                 } catch {
@@ -258,6 +262,7 @@ final class AppModel {
         }
         refreshTask = task
         await task.value
+        await backUpIfDue()
     }
 
     /// The minute timer: reloads the gauge (time-of-day mode advances), and everything if the
@@ -602,8 +607,60 @@ final class AppModel {
     }
 
     func backUpNow() async {
-        await archiveOperation(.backingUp) { provider in _ = try await provider.backUpNow() }
+        let ok = await archiveOperation(.backingUp) { provider in _ = try await provider.backUpNow() }
+        if ok { backUpPending = false }
         await reloadArchive()
+    }
+
+    // MARK: Automatic archive sync (SPEC §4.1)
+
+    /// At most one automatic push per this interval.
+    static let autoBackUpInterval: TimeInterval = 15 * 60
+
+    /// An ingest changed rows that haven't been pushed yet.
+    @ObservationIgnored private(set) var backUpPending = false
+    @ObservationIgnored private var lastAutoBackUp: Date?
+
+    /// Pushes after an ingest that changed rows, at most every 15 minutes. If the CLI holds the
+    /// database or the push fails, it stays pending for the next ingest (the core records the
+    /// failure, which surfaces as a notice).
+    func backUpIfDue(now: Date = Date()) async {
+        guard backUpPending, !showOnboarding else { return }
+        if let last = lastAutoBackUp, now.timeIntervalSince(last) < Self.autoBackUpInterval { return }
+        if await automaticBackUp() { lastAutoBackUp = now }
+    }
+
+    /// The push at quit: whatever is pending, regardless of the interval.
+    func backUpBeforeQuit() async {
+        guard backUpPending, !showOnboarding else { return }
+        await automaticBackUp()
+    }
+
+    /// One background push; `true` if it ran (or there's nothing to push to).
+    @discardableResult
+    private func automaticBackUp() async -> Bool {
+        let pushed: Bool = await serialized { [provider] in
+            do {
+                let report = try await provider.backUpInBackground()
+                // `nil`: busy, or no archive. Only "no archive" clears the flag.
+                return report != nil || self.archive?.destination.directory == nil
+            } catch {
+                return false
+            }
+        }
+        if pushed { backUpPending = false }
+        await reloadArchive()
+        return pushed
+    }
+
+    /// The pull at launch (before the first ingest) and hourly: imports other Macs' new
+    /// snapshots. Failures are recorded by the core and shown as notices.
+    func syncArchive() async {
+        guard !showOnboarding, archive?.destination.directory != nil else { return }
+        let imported: Int = await serialized { [provider] in
+            (try? await provider.pullArchive())?.importedEvents ?? 0
+        }
+        if imported > 0 { await invalidate(.dataChanged) } else { await reloadArchive() }
     }
 
     /// Imports the archive (a restore when the local store is empty), then reloads everything.

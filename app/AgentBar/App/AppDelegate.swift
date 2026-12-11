@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// FSEvents + 5-minute ingest triggers; only with the real core.
     private var scheduler: IngestScheduler?
     private var priceTimer: Timer?
+    private var archiveTimer: Timer?
     private let rustProvider: RustUsageProvider?
 
     override init() {
@@ -113,10 +114,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if model.showOnboarding {
                 showMainWindow(nil)
             } else {
+                // Other Macs' new history first (on a fresh store this is part of the restore),
+                // then this Mac's logs.
+                await model.syncArchive()
                 await model.refresh()
             }
             scheduler?.start()
+            startArchiveSync()
             if rustProvider != nil { await startPriceRefresh() }
+        }
+    }
+
+    /// Pushes this Mac's unsent history before quitting (for at most 10 seconds).
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model.backUpPending else { return .terminateNow }
+        Task { await model.backUpBeforeQuit(); replyToTerminate() }
+        Task {
+            try? await Task.sleep(for: .seconds(10))
+            replyToTerminate()
+        }
+        return .terminateLater
+    }
+
+    private var repliedToTerminate = false
+
+    private func replyToTerminate() {
+        guard !repliedToTerminate else { return }
+        repliedToTerminate = true
+        NSApp.reply(toApplicationShouldTerminate: true)
+    }
+
+    /// Pulls other Macs' history hourly (launch pulls once before the first ingest).
+    private func startArchiveSync() {
+        archiveTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.model.syncArchive() }
         }
     }
 

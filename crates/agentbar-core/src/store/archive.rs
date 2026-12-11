@@ -73,6 +73,19 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Mark every month with rows this machine owns dirty, so the next push
+    /// rewrites all of this machine's snapshots (e.g. at a new destination).
+    pub fn mark_owned_months_dirty(&self) -> Result<u64> {
+        let n = self.conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO archive_dirty_month (month)
+                 SELECT DISTINCT {MONTH_OF_TS} FROM usage_event WHERE origin_machine = ?1"
+            ),
+            [&self.machine_id],
+        )?;
+        Ok(n as u64)
+    }
+
     /// Forget that `month` is dirty (after its snapshot was written).
     pub fn clear_dirty_month(&self, month: &str) -> Result<()> {
         self.conn

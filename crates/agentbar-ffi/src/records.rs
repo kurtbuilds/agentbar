@@ -535,3 +535,17 @@ impl From<agentbar_core::pricing::PriceRefresh> for CorePriceRefresh {
         }
     }
 }
+
+/// Outcome of `AgentBarCore::set_archive_destination`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoreSwitchReport {
+    /// Other Macs' files copied from the previous destination.
+    pub copied: u64,
+    /// Files the new destination already had (kept).
+    pub already_there: u64,
+    /// Files of the previous destination that weren't on this Mac (iCloud
+    /// placeholders) and so weren't copied.
+    pub not_local: u64,
+    /// This Mac's history written to the new destination, if any.
+    pub push: Option<CorePushReport>,
+}
