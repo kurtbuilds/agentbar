@@ -12,6 +12,10 @@ jobs:
   # Decides whether the (10x-billed, often queued) macOS job needs to run.
   changes:
     runs-on: ubuntu-latest
+    # paths-filter lists a PR's files through the API.
+    permissions:
+      contents: read
+      pull-requests: read
     outputs:
       app: ${{ steps.filter.outputs.app }}
     steps:
