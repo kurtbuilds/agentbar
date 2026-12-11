@@ -1,26 +1,44 @@
 //! Fill `usage_event.cost_usd` from a [`Pricing`] table.
 
-use super::{Result, Store, from_db};
+use super::{Result, Store, from_db, get_kv, set_kv};
 use crate::model::TokenBreakdown;
 use crate::pricing::Pricing;
 use rusqlite::params;
 
+/// `meta` key: the price version every priced row was computed with.
+const COSTS_PRICED_WITH: &str = "costs_price_version";
+
 impl Store {
-    /// (Re)compute `cost_usd` for every event not yet priced with
-    /// `pricing.version()` — new or merged rows (NULL version) and rows priced
-    /// by an older table. Unknown models get `cost_usd = NULL` with the current
+    /// Price every event that is not priced with `pricing.version()`.
+    ///
+    /// Normally only rows left unpriced (`price_version IS NULL`, e.g. written
+    /// by [`Store::upsert_events`]) need work; they are found through a
+    /// partial index, so this is cheap on every ingest. Only when the table
+    /// changed since the last pass (`meta.costs_price_version` differs) are
+    /// all rows checked. Unknown models get `cost_usd = NULL` with the current
     /// version, so they are not retried until the table changes.
     /// Returns the number of rows updated.
     pub fn reprice(&self, pricing: &Pricing) -> Result<u64> {
         let version = pricing.version();
         let tx = self.conn.unchecked_transaction()?;
+        let priced_with = get_kv(&tx, "meta", COSTS_PRICED_WITH)?;
+        let all = priced_with.as_deref() != Some(version.to_string().as_str());
+        // The cheap form matches the partial index `usage_event_unpriced`.
+        let (filter, args): (&str, Vec<i64>) = if all {
+            (
+                "price_version IS NULL OR price_version != ?1",
+                vec![version],
+            )
+        } else {
+            ("price_version IS NULL", vec![])
+        };
         let rows: Vec<(i64, String, TokenBreakdown)> = {
-            let mut stmt = tx.prepare(
+            let mut stmt = tx.prepare(&format!(
                 "SELECT rowid, model, input, output, reasoning, cache_read, cache_write_5m,
                         cache_write_1h
-                 FROM usage_event WHERE price_version IS NULL OR price_version != ?1",
-            )?;
-            stmt.query_map([version], |r| {
+                 FROM usage_event WHERE {filter}"
+            ))?;
+            stmt.query_map(rusqlite::params_from_iter(args), |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,
@@ -43,6 +61,9 @@ impl Store {
             for (rowid, model, tokens) in &rows {
                 update.execute(params![rowid, pricing.cost(model, tokens), version])?;
             }
+        }
+        if all {
+            set_kv(&tx, "meta", COSTS_PRICED_WITH, &version.to_string())?;
         }
         tx.commit()?;
         Ok(rows.len() as u64)

@@ -1,24 +1,29 @@
 //! Aggregation queries (SPEC.md §6) returning the [`crate::query`] structs.
 //!
-//! Days are *logical* days ([`DayBoundary::logical_day`]), bucketed in Rust
-//! with the caller's timezone and rollover hour. SQL only pre-filters on
-//! `ts_utc` using [`DayBoundary::day_range_ms`]; at the expected scale
-//! (~10⁵ events/year) loading a range and folding it is cheap.
+//! Days are *logical* days ([`DayBoundary::logical_day`]). SQL never returns
+//! individual events: it sums usage per source per 15-minute UTC bucket
+//! ([`Queries::buckets`]), and buckets are folded into logical days here with
+//! the caller's timezone and rollover hour. Because every UTC offset and DST
+//! shift is a multiple of 15 minutes and the rollover is on the hour, a bucket
+//! never straddles two logical days.
 //!
-//! Every function is deterministic: "now" is passed in as `now_ms`.
-//! `Filter::source == None` means Overall = all *enabled* sources.
+//! Every function takes any [`Queries`] implementation — the writer's
+//! [`crate::Store`] or a concurrent [`crate::Reader`] — and is deterministic:
+//! "now" is passed in as `now_ms`. `Filter::source == None` means Overall =
+//! all *enabled* sources.
+//!
+//! No stored value can make a query panic: timestamps whose logical day
+//! cannot be computed are ignored, and sums saturate.
 
 use crate::model::{SourceKind, TokenBreakdown};
 use crate::query::{
     Amount, DateRange, DayPoint, Filter, HeatCell, Metric, ProjectRow, SourceAmount, Summary,
     WeekPoint, WeekdayPoint,
 };
-use crate::store::{EVENT_COLUMNS, Result, Store, StoredEvent, stored_event_from_row};
+use crate::store::{Queries, Result};
 use crate::time::{DayBoundary, week_start, weekday_index};
-use chrono::{Datelike, Duration, NaiveDate};
-use rusqlite::types::Value;
-use std::collections::{BTreeMap, HashSet};
-use std::rc::Rc;
+use chrono::{DateTime, Datelike, Duration, NaiveDate, Utc};
+use std::collections::BTreeMap;
 
 /// Label used for events without a working directory.
 pub const UNKNOWN_PROJECT: &str = "(unknown)";
@@ -34,85 +39,171 @@ pub struct ModelRow {
     pub amount: Amount,
 }
 
-/// Add one stored event to an [`Amount`].
+fn add_tokens(a: &mut TokenBreakdown, b: &TokenBreakdown) {
+    a.input = a.input.saturating_add(b.input);
+    a.output = a.output.saturating_add(b.output);
+    a.reasoning = a.reasoning.saturating_add(b.reasoning);
+    a.cache_read = a.cache_read.saturating_add(b.cache_read);
+    a.cache_write_5m = a.cache_write_5m.saturating_add(b.cache_write_5m);
+    a.cache_write_1h = a.cache_write_1h.saturating_add(b.cache_write_1h);
+}
+
+/// Every token, saturating (see [`TokenBreakdown::total`]).
+fn total_tokens(t: &TokenBreakdown) -> u64 {
+    [
+        t.input,
+        t.output,
+        t.reasoning,
+        t.cache_read,
+        t.cache_write_5m,
+        t.cache_write_1h,
+    ]
+    .into_iter()
+    .fold(0u64, u64::saturating_add)
+}
+
+/// Add `b` to `a` (saturating).
+pub fn add_amount(a: &mut Amount, b: &Amount) {
+    add_tokens(&mut a.tokens, &b.tokens);
+    a.cost_usd += b.cost_usd;
+    a.unpriced_tokens = a.unpriced_tokens.saturating_add(b.unpriced_tokens);
+    a.events = a.events.saturating_add(b.events);
+}
+
+/// Add one event to an [`Amount`].
 pub fn accumulate(a: &mut Amount, tokens: &TokenBreakdown, cost_usd: Option<f64>) {
-    a.tokens += *tokens;
-    a.events += 1;
+    add_tokens(&mut a.tokens, tokens);
+    a.events = a.events.saturating_add(1);
     match cost_usd {
         Some(c) => a.cost_usd += c,
-        None => a.unpriced_tokens += tokens.total(),
+        None => a.unpriced_tokens = a.unpriced_tokens.saturating_add(total_tokens(tokens)),
     }
 }
 
-fn add_event(a: &mut Amount, e: &StoredEvent) {
-    accumulate(a, &e.tokens, e.cost_usd);
+/// [`Amount::value`] computed with saturating arithmetic, so no stored
+/// value can overflow. Tokens mode excludes cache reads.
+pub fn metric_value(a: &Amount, metric: Metric) -> f64 {
+    match metric {
+        Metric::Cost => a.cost_usd,
+        Metric::Tokens => {
+            let t = &a.tokens;
+            [
+                t.input,
+                t.output,
+                t.reasoning,
+                t.cache_write_5m,
+                t.cache_write_1h,
+            ]
+            .into_iter()
+            .fold(0u64, u64::saturating_add) as f64
+        }
+    }
 }
 
-/// A day counts as active if it has any recorded tokens.
-pub fn is_active(a: &Amount) -> bool {
-    a.events > 0 && a.tokens.total() > 0
+/// The single definition of an **active** day, shared by the weekday chart
+/// and the gauge baseline: its value in the requested metric is positive.
+/// In cost mode a day whose usage is entirely unpriced is therefore *not*
+/// active (it would otherwise pull a dollar average towards $0).
+pub fn is_active(a: &Amount, metric: Metric) -> bool {
+    metric_value(a, metric) > 0.0
+}
+
+/// The logical day of `ts_ms`, or `None` if it is outside chrono's range.
+/// Non-panicking counterpart of [`DayBoundary::logical_day`].
+pub fn logical_day(b: &DayBoundary, ts_ms: i64) -> Option<NaiveDate> {
+    let utc = DateTime::<Utc>::from_timestamp_millis(ts_ms)?;
+    let local = utc.with_timezone(&b.tz).naive_local();
+    local
+        .checked_sub_signed(Duration::hours(i64::from(b.rollover_hour)))
+        .map(|t| t.date())
 }
 
 /// Sources covered by `filter`: the one requested, or every enabled source.
-pub fn filter_sources(store: &Store, filter: &Filter) -> Result<Vec<SourceKind>> {
+pub fn filter_sources(q: &impl Queries, filter: &Filter) -> Result<Vec<SourceKind>> {
     match filter.source {
         Some(k) => Ok(vec![k]),
-        None => store.enabled_sources(),
+        None => q.enabled_sources(),
     }
 }
 
-/// Load the events of `sources` whose logical day falls in `[since, until]`
-/// (inclusive, either end open).
-pub fn load_events(
-    store: &Store,
+/// Half-open UTC range `[start, end)` of logical days `[since, until]`.
+fn utc_range(b: &DayBoundary, since: Option<NaiveDate>, until: Option<NaiveDate>) -> (i64, i64) {
+    let start = since.map_or(i64::MIN, |d| b.day_start_ms(d));
+    let end = until.map_or(i64::MAX, |d| {
+        d.succ_opt().map_or(i64::MAX, |next| b.day_start_ms(next))
+    });
+    (start, end)
+}
+
+/// Usage per (logical day, source), only days with events.
+fn day_source_amounts(
+    q: &impl Queries,
     sources: &[SourceKind],
     b: &DayBoundary,
     since: Option<NaiveDate>,
     until: Option<NaiveDate>,
-) -> Result<Vec<StoredEvent>> {
-    if sources.is_empty() {
-        return Ok(Vec::new());
+) -> Result<BTreeMap<NaiveDate, BTreeMap<SourceKind, Amount>>> {
+    let (start, end) = utc_range(b, since, until);
+    let mut days: BTreeMap<NaiveDate, BTreeMap<SourceKind, Amount>> = BTreeMap::new();
+    // Buckets arrive mostly in time order: remember the UTC range of the last
+    // day seen to skip most timezone conversions.
+    let mut last: Option<(i64, i64, NaiveDate)> = None;
+    for bucket in q.buckets(sources, start, end)? {
+        let t = bucket.start_ms;
+        let day = match last {
+            Some((lo, hi, day)) if (lo..hi).contains(&t) => day,
+            _ => {
+                let Some(day) = logical_day(b, t) else {
+                    continue;
+                };
+                // Only cache plausible dates: `day_start_ms` is not meant
+                // for the far edges of chrono's range.
+                if (2000..=2200).contains(&day.year())
+                    && let Some(next) = day.succ_opt()
+                {
+                    last = Some((b.day_start_ms(day), b.day_start_ms(next), day));
+                }
+                day
+            }
+        };
+        add_amount(
+            days.entry(day)
+                .or_default()
+                .entry(bucket.source)
+                .or_default(),
+            &bucket.amount,
+        );
     }
-    let start = since.map_or(i64::MIN, |d| b.day_start_ms(d));
-    let end = until.map_or(i64::MAX, |d| b.day_range_ms(d).1);
-    let ids: Vec<Value> = sources
-        .iter()
-        .map(|k| Value::Text(k.id().to_string()))
-        .collect();
-    let placeholders = vec!["?"; ids.len()].join(",");
-    let sql = format!(
-        "SELECT {EVENT_COLUMNS} FROM usage_event
-         WHERE ts_utc >= ? AND ts_utc < ? AND source_id IN ({placeholders})
-         ORDER BY ts_utc"
-    );
-    let mut params: Vec<Value> = vec![Value::Integer(start), Value::Integer(end)];
-    params.extend(ids);
-    let mut stmt = store.conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(params), stored_event_from_row)?;
-    let mut out = Vec::new();
-    for r in rows {
-        let e = r?;
-        let day = b.logical_day(e.ts_ms);
-        if since.is_none_or(|s| day >= s) && until.is_none_or(|u| day <= u) {
-            out.push(e);
-        }
-    }
-    Ok(out)
+    Ok(days)
 }
 
 /// Per-logical-day totals (only days with events).
 pub fn day_amounts(
-    store: &Store,
+    q: &impl Queries,
     sources: &[SourceKind],
     b: &DayBoundary,
     since: Option<NaiveDate>,
     until: Option<NaiveDate>,
 ) -> Result<BTreeMap<NaiveDate, Amount>> {
-    let mut days: BTreeMap<NaiveDate, Amount> = BTreeMap::new();
-    for e in load_events(store, sources, b, since, until)? {
-        add_event(days.entry(b.logical_day(e.ts_ms)).or_default(), &e);
-    }
-    Ok(days)
+    Ok(day_source_amounts(q, sources, b, since, until)?
+        .into_iter()
+        .map(|(day, by_source)| {
+            let mut total = Amount::default();
+            for a in by_source.values() {
+                add_amount(&mut total, a);
+            }
+            (day, total)
+        })
+        .collect())
+}
+
+/// The first logical day with data among `sources`.
+pub fn first_day(
+    q: &impl Queries,
+    sources: &[SourceKind],
+    b: &DayBoundary,
+) -> Result<Option<NaiveDate>> {
+    Ok(q.ts_bounds(sources)?.and_then(|(lo, _)| logical_day(b, lo)))
 }
 
 /// Resolve an open-ended range to concrete days: `since` defaults to the
@@ -131,35 +222,35 @@ fn days_between(start: NaiveDate, end: NaiveDate) -> impl Iterator<Item = NaiveD
     start.iter_days().take_while(move |d| *d <= end)
 }
 
-pub fn summary(store: &Store, filter: &Filter, b: &DayBoundary, now_ms: i64) -> Result<Summary> {
-    let sources = filter_sources(store, filter)?;
+/// Headline totals. `filter.source` applies; **`filter.range` is ignored**:
+/// `today`, `this_week` (Monday of the current ISO week through today) and
+/// `this_month` are always relative to `now_ms`, and `all_time` is every
+/// stored event (as are `first_event_ms` / `last_event_ms`).
+pub fn summary(q: &impl Queries, filter: &Filter, b: &DayBoundary, now_ms: i64) -> Result<Summary> {
+    let sources = filter_sources(q, filter)?;
     let today = b.logical_day(now_ms);
     let week = week_start(today);
-    let month = today.with_day(1).expect("day 1 exists");
+    let month = today.with_day(1).unwrap_or(today);
+    let bounds = q.ts_bounds(&sources)?;
     let mut s = Summary {
         today: Amount::default(),
         this_week: Amount::default(),
         this_month: Amount::default(),
-        all_time: Amount::default(),
-        first_event_ms: None,
-        last_event_ms: None,
+        all_time: q.totals(&sources, i64::MIN, i64::MAX)?,
+        first_event_ms: bounds.map(|b| b.0),
+        last_event_ms: bounds.map(|b| b.1),
     };
-    for e in load_events(store, &sources, b, filter.range.since, filter.range.until)? {
-        let day = b.logical_day(e.ts_ms);
-        add_event(&mut s.all_time, &e);
-        if day <= today {
-            if day == today {
-                add_event(&mut s.today, &e);
-            }
-            if day >= week {
-                add_event(&mut s.this_week, &e);
-            }
-            if day >= month {
-                add_event(&mut s.this_month, &e);
-            }
+    let days = day_amounts(q, &sources, b, Some(week.min(month)), Some(today))?;
+    for (day, a) in &days {
+        if *day == today {
+            add_amount(&mut s.today, a);
         }
-        s.first_event_ms = Some(s.first_event_ms.map_or(e.ts_ms, |t| t.min(e.ts_ms)));
-        s.last_event_ms = Some(s.last_event_ms.map_or(e.ts_ms, |t| t.max(e.ts_ms)));
+        if *day >= week {
+            add_amount(&mut s.this_week, a);
+        }
+        if *day >= month {
+            add_amount(&mut s.this_month, a);
+        }
     }
     Ok(s)
 }
@@ -168,13 +259,13 @@ pub fn summary(store: &Store, filter: &Filter, b: &DayBoundary, now_ms: i64) -> 
 /// get a dense series. An open `since` starts at the first day with data;
 /// an open `until` ends today.
 pub fn daily(
-    store: &Store,
+    q: &impl Queries,
     filter: &Filter,
     b: &DayBoundary,
     now_ms: i64,
 ) -> Result<Vec<DayPoint>> {
-    let sources = filter_sources(store, filter)?;
-    let days = day_amounts(store, &sources, b, filter.range.since, filter.range.until)?;
+    let sources = filter_sources(q, filter)?;
+    let days = day_amounts(q, &sources, b, filter.range.since, filter.range.until)?;
     let today = b.logical_day(now_ms);
     let Some((start, end)) = concrete_range(&filter.range, days.keys().next().copied(), today)
     else {
@@ -189,18 +280,18 @@ pub fn daily(
 }
 
 /// One point per ISO week (Monday start) overlapping the range, dense, with
-/// a per-source split (non-zero sources only, in [`SourceKind`] order).
+/// a per-source split (sources with any events, in [`SourceKind`] order).
 pub fn weekly(
-    store: &Store,
+    q: &impl Queries,
     filter: &Filter,
     b: &DayBoundary,
     now_ms: i64,
 ) -> Result<Vec<WeekPoint>> {
-    let sources = filter_sources(store, filter)?;
-    let events = load_events(store, &sources, b, filter.range.since, filter.range.until)?;
+    let sources = filter_sources(q, filter)?;
+    let days = day_source_amounts(q, &sources, b, filter.range.since, filter.range.until)?;
     let today = b.logical_day(now_ms);
-    let first_day = events.first().map(|e| b.logical_day(e.ts_ms));
-    let Some((start, end)) = concrete_range(&filter.range, first_day, today) else {
+    let Some((start, end)) = concrete_range(&filter.range, days.keys().next().copied(), today)
+    else {
         return Ok(Vec::new());
     };
     let mut weeks: BTreeMap<NaiveDate, (Amount, BTreeMap<SourceKind, Amount>)> = BTreeMap::new();
@@ -209,12 +300,14 @@ pub fn weekly(
         weeks.insert(w, Default::default());
         w += Duration::days(7);
     }
-    for e in &events {
-        let Some(entry) = weeks.get_mut(&week_start(b.logical_day(e.ts_ms))) else {
+    for (day, by_source) in &days {
+        let Some(entry) = weeks.get_mut(&week_start(*day)) else {
             continue;
         };
-        add_event(&mut entry.0, e);
-        add_event(entry.1.entry(e.source).or_default(), e);
+        for (source, a) in by_source {
+            add_amount(&mut entry.0, a);
+            add_amount(entry.1.entry(*source).or_default(), a);
+        }
     }
     Ok(weeks
         .into_iter()
@@ -223,30 +316,39 @@ pub fn weekly(
             amount,
             by_source: by_source
                 .into_iter()
-                .filter(|(_, a)| is_active(a))
+                .filter(|(_, a)| a.events > 0)
                 .map(|(source, amount)| SourceAmount { source, amount })
                 .collect(),
         })
         .collect())
 }
 
-/// Average per **active** day for each weekday (Monday first). The current
-/// logical day is excluded: it is still in progress and would drag its
-/// weekday's average down (the gauge baseline excludes it too).
+/// Average per **active** day for each weekday (Monday first).
+///
+/// A day is active if its value in `metric` is positive ([`is_active`]) — the
+/// same rule the gauge baseline uses, so the weekday chart and the ring agree.
+/// Both averages (`avg_cost_usd`, `avg_metric_tokens`) and `active_days` are
+/// over the days active in `metric`; ask again with the other metric when the
+/// unit toggle changes. The current logical day is excluded: it is still in
+/// progress (the gauge baseline excludes it too).
 pub fn weekday_avg(
-    store: &Store,
+    q: &impl Queries,
     filter: &Filter,
     b: &DayBoundary,
     now_ms: i64,
+    metric: Metric,
 ) -> Result<Vec<WeekdayPoint>> {
-    let sources = filter_sources(store, filter)?;
+    let sources = filter_sources(q, filter)?;
     let today = b.logical_day(now_ms);
-    let days = day_amounts(store, &sources, b, filter.range.since, filter.range.until)?;
+    let days = day_amounts(q, &sources, b, filter.range.since, filter.range.until)?;
     let mut sums = [(0.0f64, 0.0f64, 0u32); 7];
-    for (day, a) in days.iter().filter(|(d, a)| **d != today && is_active(a)) {
+    for (day, a) in days
+        .iter()
+        .filter(|(d, a)| **d != today && is_active(a, metric))
+    {
         let s = &mut sums[usize::from(weekday_index(*day))];
         s.0 += a.cost_usd;
-        s.1 += a.tokens.metric_tokens() as f64;
+        s.1 += metric_value(a, Metric::Tokens);
         s.2 += 1;
     }
     Ok(sums
@@ -283,13 +385,13 @@ pub fn heat_level(value: f64, max: f64) -> u8 {
 /// trailing [`HEATMAP_DAYS`] days ending at `until` (or today). For a year
 /// view pass `since = Jan 1`, `until = Dec 31`.
 pub fn heatmap(
-    store: &Store,
+    q: &impl Queries,
     filter: &Filter,
     b: &DayBoundary,
     now_ms: i64,
     metric: Metric,
 ) -> Result<Vec<HeatCell>> {
-    let sources = filter_sources(store, filter)?;
+    let sources = filter_sources(q, filter)?;
     let end = filter.range.until.unwrap_or_else(|| b.logical_day(now_ms));
     let start = filter
         .range
@@ -298,17 +400,17 @@ pub fn heatmap(
     if start > end {
         return Ok(Vec::new());
     }
-    let days = day_amounts(store, &sources, b, Some(start), Some(end))?;
+    let days = day_amounts(q, &sources, b, Some(start), Some(end))?;
     let max = days
         .values()
-        .map(|a| a.value(metric))
+        .map(|a| metric_value(a, metric))
         .fold(0.0f64, f64::max);
     Ok(days_between(start, end)
         .map(|day| {
             let amount = days.get(&day).copied().unwrap_or_default();
             HeatCell {
                 day,
-                level: heat_level(amount.value(metric), max),
+                level: heat_level(metric_value(&amount, metric), max),
                 amount,
             }
         })
@@ -318,45 +420,30 @@ pub fn heatmap(
 /// Usage per project (git root, or cwd outside a repo), busiest first by
 /// `metric`.
 pub fn projects(
-    store: &Store,
+    q: &impl Queries,
     filter: &Filter,
     b: &DayBoundary,
     metric: Metric,
 ) -> Result<Vec<ProjectRow>> {
-    let sources = filter_sources(store, filter)?;
-    struct Acc {
-        amount: Amount,
-        sessions: HashSet<(SourceKind, Rc<str>)>,
-        last: i64,
-    }
-    let mut by: BTreeMap<String, Acc> = BTreeMap::new();
-    for e in load_events(store, &sources, b, filter.range.since, filter.range.until)? {
-        let key = e.project.clone().unwrap_or_else(|| UNKNOWN_PROJECT.into());
-        let acc = by.entry(key).or_insert_with(|| Acc {
-            amount: Amount::default(),
-            sessions: HashSet::new(),
-            last: i64::MIN,
-        });
-        add_event(&mut acc.amount, &e);
-        if let Some(s) = &e.session_id {
-            acc.sessions.insert((e.source, Rc::from(s.as_str())));
-        }
-        acc.last = acc.last.max(e.ts_ms);
-    }
-    let mut rows: Vec<ProjectRow> = by
+    let sources = filter_sources(q, filter)?;
+    let (start, end) = utc_range(b, filter.range.since, filter.range.until);
+    let mut rows: Vec<ProjectRow> = q
+        .project_totals(&sources, start, end)?
         .into_iter()
-        .map(|(project, acc)| ProjectRow {
-            name: project_name(&project),
-            project,
-            amount: acc.amount,
-            sessions: acc.sessions.len() as u64,
-            last_active_ms: acc.last,
+        .map(|t| {
+            let project = t.project.unwrap_or_else(|| UNKNOWN_PROJECT.into());
+            ProjectRow {
+                name: project_name(&project),
+                project,
+                amount: t.amount,
+                sessions: t.sessions,
+                last_active_ms: t.last_ms,
+            }
         })
         .collect();
     rows.sort_by(|a, b| {
-        b.amount
-            .value(metric)
-            .total_cmp(&a.amount.value(metric))
+        metric_value(&b.amount, metric)
+            .total_cmp(&metric_value(&a.amount, metric))
             .then_with(|| a.project.cmp(&b.project))
     });
     Ok(rows)
@@ -374,25 +461,23 @@ pub fn project_name(project: &str) -> String {
 }
 
 /// Totals per (source, model) in the range, by source then cost descending.
-pub fn by_model(store: &Store, filter: &Filter, b: &DayBoundary) -> Result<Vec<ModelRow>> {
-    let sources = filter_sources(store, filter)?;
-    let mut by: BTreeMap<(SourceKind, String), Amount> = BTreeMap::new();
-    for e in load_events(store, &sources, b, filter.range.since, filter.range.until)? {
-        add_event(by.entry((e.source, e.model.clone())).or_default(), &e);
-    }
-    let mut rows: Vec<ModelRow> = by
+pub fn by_model(q: &impl Queries, filter: &Filter, b: &DayBoundary) -> Result<Vec<ModelRow>> {
+    let sources = filter_sources(q, filter)?;
+    let (start, end) = utc_range(b, filter.range.since, filter.range.until);
+    let mut rows: Vec<ModelRow> = q
+        .model_totals(&sources, start, end)?
         .into_iter()
-        .map(|((source, model), amount)| ModelRow {
-            source,
-            model,
-            amount,
+        .map(|t| ModelRow {
+            source: t.source,
+            model: t.model,
+            amount: t.amount,
         })
         .collect();
     rows.sort_by(|a, b| {
         a.source
             .cmp(&b.source)
             .then_with(|| b.amount.cost_usd.total_cmp(&a.amount.cost_usd))
-            .then_with(|| b.amount.tokens.total().cmp(&a.amount.tokens.total()))
+            .then_with(|| total_tokens(&b.amount.tokens).cmp(&total_tokens(&a.amount.tokens)))
             .then_with(|| a.model.cmp(&b.model))
     });
     Ok(rows)

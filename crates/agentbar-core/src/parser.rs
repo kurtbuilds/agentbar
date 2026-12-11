@@ -88,6 +88,17 @@ pub trait SourceParser: Send + Sync {
 
     /// Bump when parsing behavior changes; the engine fully re-parses every
     /// file whose stored cursor has an older version.
+    ///
+    /// Each stored event records the version that produced it. A re-parsed
+    /// event from a **newer** version *replaces* the stored row (so a fix can
+    /// lower an over-counted value or correct a model), the same version
+    /// merges with it, and an older version is ignored.
+    ///
+    /// **Key format change ⇒ needs rebuild.** Replacement works per
+    /// `dedup_key`. If a change alters how `dedup_key` is built, bumping the
+    /// version is not enough: rows stored under the old keys would survive
+    /// next to the new ones and double-count. Such a change must also trigger
+    /// [`crate::Engine::rebuild_source`] for the source.
     fn parser_version(&self) -> u32;
 
     /// Candidate root directories for this source, honoring env overrides

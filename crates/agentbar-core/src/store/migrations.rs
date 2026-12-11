@@ -1,9 +1,9 @@
 //! Versioned schema migrations. `meta.schema_version` records the number of
-//! migrations applied; each entry of [`MIGRATIONS`] runs exactly once, in its
-//! own transaction, in order. Never edit a shipped migration — append a new one.
+//! migrations applied; each entry of [`MIGRATIONS`] runs exactly once, in
+//! order, inside one write transaction (see [`migrate`]). Never edit a shipped migration — append a new one.
 
 use super::StoreError;
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// Migration `i` (0-based) upgrades the schema from version `i` to `i + 1`.
 pub(super) const MIGRATIONS: &[&str] = &[
@@ -63,13 +63,39 @@ pub(super) const MIGRATIONS: &[&str] = &[
 
     CREATE TABLE setting (key TEXT PRIMARY KEY, value TEXT);
     "#,
+    // v2 — review fixes (A6):
+    // - usage_event.parser_version: the version of the parser that produced
+    //   the stored values. A newer parser replaces a row instead of merging
+    //   into it (see `store::merge`). Rows from v1 databases are version 0.
+    // - (source_id, ts_utc) index: every query filters on source, then time.
+    //   It supersedes the ts-only index.
+    // - partial index of unpriced rows, so the per-ingest pricing pass does
+    //   not scan the whole table.
+    // - file_cursor.prefix_hash: fingerprint of the bytes before
+    //   `byte_offset`, checked before resuming an AppendOnly file.
+    r#"
+    ALTER TABLE usage_event ADD COLUMN parser_version INTEGER NOT NULL DEFAULT 0;
+    DROP INDEX IF EXISTS usage_event_ts;
+    CREATE INDEX usage_event_source_ts ON usage_event(source_id, ts_utc, input, output,
+        reasoning, cache_read, cache_write_5m, cache_write_1h, cost_usd);
+    CREATE INDEX usage_event_unpriced ON usage_event(source_id) WHERE price_version IS NULL;
+    ALTER TABLE file_cursor ADD COLUMN prefix_hash INTEGER;
+    "#,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
 
+/// Bring the schema up to [`SCHEMA_VERSION`].
+///
+/// The version is read and every pending migration applied inside a single
+/// `BEGIN IMMEDIATE` transaction, which takes SQLite's write lock up front.
+/// When the app and the CLI open a fresh database at the same moment, the
+/// second one waits (busy timeout), then reads the first one's version
+/// instead of migrating a second time.
 pub(super) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
-    conn.execute_batch("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);")?;
-    let current: u32 = match conn
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);")?;
+    let current: u32 = match tx
         .query_row(
             "SELECT value FROM meta WHERE key = 'schema_version'",
             [],
@@ -89,14 +115,13 @@ pub(super) fn migrate(conn: &mut Connection) -> Result<(), StoreError> {
         });
     }
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(current as usize) {
-        let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
         tx.execute(
             "INSERT INTO meta (key, value) VALUES ('schema_version', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             [(i as u32 + 1).to_string()],
         )?;
-        tx.commit()?;
     }
+    tx.commit()?;
     Ok(())
 }

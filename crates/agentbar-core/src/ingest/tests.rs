@@ -7,7 +7,11 @@ use std::time::Duration;
 
 type Calls = Arc<Mutex<Vec<(String, Option<Resume>)>>>;
 
-/// Line format: `<key> <ts_ms> <input> [cwd]`. `.jsonl` = AppendOnly,
+/// Event times in fixtures are offsets from this (2023-11-14), so they pass
+/// the ingest timestamp validation.
+const T0: i64 = 1_700_000_000_000;
+
+/// Line format: `<key> <ts offset ms> <input> [cwd]`. `.jsonl` = AppendOnly,
 /// `.zst` = Immutable, `.db` = Rewritable with a `-wal` companion.
 /// A file whose first line is `BROKEN` is a format error. State counts lines.
 struct FakeParser {
@@ -87,7 +91,7 @@ impl SourceParser for FakeParser {
             out.events.push(UsageEvent {
                 source: self.kind,
                 dedup_key: f[0].into(),
-                ts_ms: f[1].parse().unwrap(),
+                ts_ms: T0 + f[1].parse::<i64>().unwrap(),
                 model: "m".into(),
                 session_id: Some(format!("s-{}", f[0])),
                 cwd: f.get(3).map(|s| s.to_string()),
@@ -144,6 +148,7 @@ impl Fixture {
             vec![Box::new(parser)],
             Env::default(),
         )
+        .unwrap()
     }
 
     fn engine(&self) -> Engine {
@@ -193,9 +198,10 @@ fn parses_new_files_then_skips_unchanged() {
     assert_eq!(s.roots_found, vec![fx.root()]);
     assert_eq!(e.store().event_count(None).unwrap(), 3);
     assert_eq!(fx.take_calls().len(), 2);
-    // Every new event is priced right after the run (the fake model is
-    // unknown, so the cost is NULL but stamped with the table version).
-    assert_eq!(r.events_repriced, 3);
+    // Every new event is priced in the transaction that commits it (the fake
+    // model is unknown, so the cost is NULL but stamped with the table
+    // version), leaving nothing for the pricing pass after the run.
+    assert_eq!(r.events_repriced, 0);
     let k1 = e
         .store()
         .get_event(SourceKind::Claude, "k1")
@@ -242,7 +248,7 @@ fn append_only_growth_resumes_from_last_complete_line() {
         .get_event(SourceKind::Claude, "k3")
         .unwrap()
         .unwrap();
-    assert_eq!(k3.ts_ms, 3000);
+    assert_eq!(k3.ts_ms, T0 + 3000);
     let c = e.store().cursor(&f.to_string_lossy()).unwrap().unwrap();
     assert_eq!(c.state, b"3", "parser state is carried across resumes");
 }
@@ -434,13 +440,14 @@ fn project_resolution() {
     let gone = fx.dir.path().join("gone/away");
 
     let s = |p: &Path| p.to_string_lossy().into_owned();
-    assert_eq!(resolve_project(&s(&repo.join("sub/deep"))), s(&repo));
-    assert_eq!(resolve_project(&s(&repo)), s(&repo));
-    assert_eq!(resolve_project(&s(&wt)), s(&wt));
-    assert_eq!(resolve_project(&s(&gone)), s(&gone));
+    let none = Path::new("");
+    assert_eq!(resolve_project(&s(&repo.join("sub/deep")), none), s(&repo));
+    assert_eq!(resolve_project(&s(&repo), none), s(&repo));
+    assert_eq!(resolve_project(&s(&wt), none), s(&wt));
+    assert_eq!(resolve_project(&s(&gone), none), s(&gone));
     // Outside any repo (the temp dir is not inside a git checkout).
     if !fx.dir.path().ancestors().any(|a| a.join(".git").exists()) {
-        assert_eq!(resolve_project(&s(&plain)), s(&plain));
+        assert_eq!(resolve_project(&s(&plain), none), s(&plain));
     }
 
     write(
@@ -483,7 +490,7 @@ fn detected_sources_reports_roots_counts_and_bounds() {
     assert_eq!(d[0].event_count, 3);
     assert_eq!(
         (d[0].first_event_ms, d[0].last_event_ms),
-        (Some(1000), Some(5000))
+        (Some(T0 + 1000), Some(T0 + 5000))
     );
 }
 
@@ -504,7 +511,7 @@ fn concurrent_ingests_are_serialized_by_lock_file() {
     let fx = Fixture::new();
     write(&fx.file("a.jsonl"), "k1 1000 5\n");
     drop(Store::open(fx.db_path()).unwrap());
-    let held = IngestLock::acquire(Some(&fx.db_path())).unwrap();
+    let held = IngestLock::acquire(Some(&fx.db_path()), true).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
     let db = fx.db_path();
     let root = fx.root();
@@ -520,7 +527,8 @@ fn concurrent_ingests_are_serialized_by_lock_file() {
             Store::open(db).unwrap(),
             vec![Box::new(parser)],
             Env::default(),
-        );
+        )
+        .unwrap();
         e.ingest().unwrap();
         tx.send(()).unwrap();
     });
@@ -547,6 +555,7 @@ fn plan_matrix() {
         parser_version: 1,
         state: vec![1],
         companion_mtime_ns: None,
+        prefix_hash: None,
     };
     use FileKind::*;
     assert_eq!(plan(AppendOnly, 1, st, None, None), Plan::Full);
@@ -580,4 +589,291 @@ fn plan_matrix() {
     );
     assert_eq!(plan(Rewritable, 1, st, None, Some(&c)), Plan::Skip);
     assert_eq!(plan(Rewritable, 1, st, Some(3), Some(&c)), Plan::Full);
+}
+
+fn input_of(e: &Engine, key: &str) -> u64 {
+    e.store()
+        .get_event(SourceKind::Claude, key)
+        .unwrap()
+        .unwrap()
+        .tokens
+        .input
+}
+
+#[test]
+fn parser_fix_lowers_over_counted_values() {
+    let fx = Fixture::new();
+    let f = fx.file("a.jsonl");
+    write(&f, "k1 1000 500\n");
+    fx.engine_v(1).ingest().unwrap();
+    // A buggy v1 over-counted; the same version can never lower the value…
+    write(&f, "k1 1000 5\n");
+    let e = fx.engine_v(1);
+    e.ingest().unwrap();
+    assert_eq!(input_of(&e, "k1"), 500);
+    // …but the fixed v2 parser replaces it.
+    let e = fx.engine_v(2);
+    e.ingest().unwrap();
+    assert_eq!(input_of(&e, "k1"), 5);
+    let stored = e
+        .store()
+        .get_event(SourceKind::Claude, "k1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.parser_version, 2);
+}
+
+#[test]
+fn rebuild_source_drops_rows_with_stale_keys() {
+    let fx = Fixture::new();
+    let f = fx.file("a.jsonl");
+    write(&f, "old-key 1000 5\n");
+    let e = fx.engine();
+    e.ingest().unwrap();
+    // The parser now derives a different key for the same call.
+    write(&f, "new-key 1000 5\n");
+    e.ingest_full().unwrap();
+    assert_eq!(e.store().event_count(None).unwrap(), 2, "double count");
+    let r = e.rebuild_source(SourceKind::Claude).unwrap();
+    assert_eq!(source_report(&r).files_parsed, 1);
+    assert_eq!(e.store().event_count(None).unwrap(), 1);
+    assert!(
+        e.store()
+            .get_event(SourceKind::Claude, "new-key")
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn invalid_timestamps_are_skipped_and_counted() {
+    let fx = Fixture::new();
+    // Offsets from T0: epoch 0, 2014-12-31, and ~28 years ahead.
+    write(
+        &fx.file("a.jsonl"),
+        &format!(
+            "bad1 {} 5\nbad2 {} 5\nbad3 900000000000000 5\nok 1000 5\n",
+            -T0,
+            MIN_EVENT_TS_MS - 1 - T0
+        ),
+    );
+    let e = fx.engine();
+    let r = e.ingest().unwrap();
+    let s = source_report(&r);
+    assert_eq!((s.invalid_timestamps, s.records_skipped), (3, 3));
+    assert_eq!(s.events_upserted, 1);
+    assert_eq!(e.store().event_count(None).unwrap(), 1);
+    let now = 1_800_000_000_000;
+    assert!(valid_event_ts(now + MAX_EVENT_FUTURE_MS, now));
+    assert!(!valid_event_ts(now + MAX_EVENT_FUTURE_MS + 1, now));
+    assert!(!valid_event_ts(i64::MIN, now));
+    assert!(valid_event_ts(MIN_EVENT_TS_MS, now));
+    assert!(!valid_event_ts(MIN_EVENT_TS_MS - 1, now));
+}
+
+#[test]
+fn truncated_and_regrown_file_is_reparsed_in_full() {
+    let fx = Fixture::new();
+    let f = fx.file("a.jsonl");
+    write(&f, "k1 1000 5\nk2 2000 6\n");
+    let e = fx.engine();
+    e.ingest().unwrap();
+    let inode = std::fs::metadata(&f).unwrap().ino();
+    fx.take_calls();
+    // Rewritten in place (same inode), now longer than before.
+    write(&f, "z1 1000 1\nz2 2000 2\nz3 3000 3\n");
+    assert_eq!(std::fs::metadata(&f).unwrap().ino(), inode);
+    e.ingest().unwrap();
+    assert_eq!(fx.take_calls(), vec![("a.jsonl".into(), None)]);
+    assert!(
+        e.store()
+            .get_event(SourceKind::Claude, "z1")
+            .unwrap()
+            .is_some()
+    );
+    // A plain append afterwards resumes again.
+    append(&f, "z4 4000 4\n");
+    e.ingest().unwrap();
+    assert_eq!(fx.take_calls(), vec![("a.jsonl".into(), Some(30))]);
+}
+
+#[test]
+fn cursor_without_fingerprint_is_not_resumed() {
+    let fx = Fixture::new();
+    let f = fx.file("a.jsonl");
+    write(&f, "k1 1000 5\n");
+    let e = fx.engine();
+    e.ingest().unwrap();
+    // A cursor written before fingerprints existed.
+    e.store()
+        .exec("UPDATE file_cursor SET prefix_hash = NULL", [])
+        .unwrap();
+    fx.take_calls();
+    append(&f, "k2 2000 6\n");
+    e.ingest().unwrap();
+    assert_eq!(fx.take_calls(), vec![("a.jsonl".into(), None)]);
+}
+
+#[test]
+fn try_ingest_reports_busy_instead_of_waiting() {
+    let fx = Fixture::new();
+    write(&fx.file("a.jsonl"), "k1 1000 5\n");
+    let e = fx.engine();
+    let held = IngestLock::acquire(Some(&fx.db_path()), true).unwrap();
+    assert!(matches!(e.try_ingest(), Err(IngestError::Busy)));
+    drop(held);
+    assert_eq!(source_report(&e.try_ingest().unwrap()).events_upserted, 1);
+}
+
+#[test]
+fn delete_source_data_waits_for_a_running_ingest() {
+    let fx = Fixture::new();
+    write(&fx.file("a.jsonl"), "k1 1000 5\n");
+    fx.engine().ingest().unwrap();
+    let held = IngestLock::acquire(Some(&fx.db_path()), true).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let db = fx.db_path();
+    let t = std::thread::spawn(move || {
+        let e = Engine::new(Store::open(db).unwrap(), Vec::new(), Env::default()).unwrap();
+        tx.send(e.delete_source_data(SourceKind::Claude).unwrap())
+            .unwrap();
+    });
+    assert!(rx.recv_timeout(Duration::from_millis(300)).is_err());
+    drop(held);
+    assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), 1);
+    t.join().unwrap();
+}
+
+#[test]
+fn errors_are_structured() {
+    let fx = Fixture::new();
+    let f = fx.file("bad.jsonl");
+    write(&f, "BROKEN\n");
+    let r = fx.engine().ingest().unwrap();
+    let issue = r.errors().next().unwrap();
+    assert_eq!(issue.path, f);
+    assert_eq!(issue.source, SourceKind::Claude);
+    assert_eq!(issue.kind, IngestIssueKind::Format);
+    assert!(issue.message.contains("broken"));
+    assert!(issue.to_string().starts_with(&*f.to_string_lossy()));
+}
+
+const PRICED_M: &str = r#"{"anthropic": {"models": {"m": {"cost": {"input": 1, "output": 1}}}}}"#;
+
+#[test]
+fn every_process_prices_from_the_database_table() {
+    let fx = Fixture::new();
+    write(&fx.file("a.jsonl"), "k1 1000 1000000\n");
+    // Two engines on one DB, like the app and the CLI.
+    let app = fx.engine();
+    let cli = fx.engine();
+    assert_eq!(app.pricing().version(), Pricing::bundled().version());
+    let refreshed = Pricing::from_models_dev_json(PRICED_M).unwrap();
+    app.set_pricing(refreshed.clone()).unwrap();
+
+    // The CLI picks up the refreshed table instead of its bundled one…
+    cli.ingest().unwrap();
+    assert_eq!(cli.pricing().version(), refreshed.version());
+    let k1 = cli
+        .store()
+        .get_event(SourceKind::Claude, "k1")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (k1.cost_usd, k1.price_version),
+        (Some(1.0), Some(refreshed.version()))
+    );
+    // …so alternating ingests never reprice anything.
+    write(&fx.file("b.jsonl"), "k2 1000 5\n");
+    assert_eq!(app.ingest().unwrap().events_repriced, 0);
+    assert_eq!(cli.ingest().unwrap().events_repriced, 0);
+    // A newly opened engine starts from the stored table too.
+    assert_eq!(fx.engine().pricing().version(), refreshed.version());
+}
+
+#[test]
+fn set_pricing_reprices_existing_rows() {
+    let fx = Fixture::new();
+    write(&fx.file("a.jsonl"), "k1 1000 1000000\n");
+    let e = fx.engine();
+    e.ingest().unwrap();
+    assert_eq!(
+        e.store()
+            .get_event(SourceKind::Claude, "k1")
+            .unwrap()
+            .unwrap()
+            .cost_usd,
+        None
+    );
+    assert_eq!(
+        e.set_pricing(Pricing::from_models_dev_json(PRICED_M).unwrap())
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        e.store()
+            .get_event(SourceKind::Claude, "k1")
+            .unwrap()
+            .unwrap()
+            .cost_usd,
+        Some(1.0)
+    );
+}
+
+#[test]
+fn project_resolution_stops_at_home() {
+    let fx = Fixture::new();
+    let home = fx.dir.path().join("home");
+    // A dotfiles repo at ~/.git.
+    std::fs::create_dir_all(home.join(".git")).unwrap();
+    let scratch = home.join("scratch/deep");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let repo = home.join("code/repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+
+    assert_eq!(resolve_project(&s(&scratch), &home), s(&scratch));
+    assert_eq!(resolve_project(&s(&repo.join("src")), &home), s(&repo));
+    assert_eq!(resolve_project(&s(&home), &home), s(&home));
+    // Without a home boundary the dotfiles repo would claim everything.
+    assert_eq!(resolve_project(&s(&scratch), Path::new("")), s(&home));
+
+    // The engine uses `Env::home`.
+    write(&fx.file("a.jsonl"), &format!("k1 1000 5 {}\n", s(&scratch)));
+    let parser = FakeParser {
+        kind: SourceKind::Claude,
+        version: 1,
+        roots: vec![fx.root()],
+        calls: fx.calls.clone(),
+    };
+    let e = Engine::new(
+        Store::open(fx.db_path()).unwrap(),
+        vec![Box::new(parser)],
+        Env {
+            home: home.clone(),
+            ..Env::default()
+        },
+    )
+    .unwrap();
+    e.ingest().unwrap();
+    assert_eq!(
+        e.store()
+            .get_event(SourceKind::Claude, "k1")
+            .unwrap()
+            .unwrap()
+            .project,
+        Some(s(&scratch))
+    );
+}
+
+#[test]
+fn reader_sees_ingested_data() {
+    let fx = Fixture::new();
+    write(&fx.file("a.jsonl"), "k1 1000 5\n");
+    let e = fx.engine();
+    let reader = e.reader().unwrap();
+    e.ingest().unwrap();
+    let total = crate::store::Queries::totals(&reader, &[SourceKind::Claude], 0, i64::MAX).unwrap();
+    assert_eq!((total.events, total.tokens.input), (1, 5));
 }

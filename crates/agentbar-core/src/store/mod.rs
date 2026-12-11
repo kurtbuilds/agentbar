@@ -2,20 +2,39 @@
 //! it is opened in WAL mode with a busy timeout so concurrent readers never
 //! block. Writers are serialized by the ingest engine's lock file.
 //!
+//! Two handles open the same database:
+//! - [`Store`]: the single **writer** connection, owned by the ingest
+//!   [`crate::Engine`] (ingest, settings, source management, pricing).
+//! - [`Reader`]: a cheap-to-clone, `Send + Sync` **query** handle with its own
+//!   read-only connections, so UI queries never wait behind an ingest
+//!   (WAL lets readers run concurrently with the writer).
+//!
+//! All SQL lives in this module; the aggregation layer only sees the
+//! pre-aggregated results of [`Queries`].
+//!
 //! The store is the permanent archive: events are only removed by an explicit
 //! [`Store::delete_source_data`].
 
 mod cursor;
+mod merge;
 mod migrations;
+mod prices;
+mod queries;
+mod reader;
 mod reprice;
 
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
+use crate::pricing::Pricing;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub use cursor::FileCursor;
+pub use merge::merge_tokens;
 pub use migrations::SCHEMA_VERSION;
+pub use queries::{BUCKET_MS, Bucket, ModelTotal, ProjectTotal, Queries};
+pub use reader::Reader;
 
 /// How long a connection waits on a locked database before failing.
 pub const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -49,11 +68,14 @@ pub struct SourceRow {
 }
 
 /// An event ready to be stored: the parser's [`UsageEvent`] plus the project
-/// the ingest engine resolved from its `cwd`.
+/// the ingest engine resolved from its `cwd` and the version of the parser
+/// that produced it (see the merge rules on [`Store::upsert_events`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventRecord {
     pub event: UsageEvent,
     pub project: Option<String>,
+    /// [`crate::SourceParser::parser_version`] of the producing parser.
+    pub parser_version: u32,
 }
 
 /// A stored `usage_event` row.
@@ -71,16 +93,29 @@ pub struct StoredEvent {
     pub cost_usd: Option<f64>,
     /// Price table version `cost_usd` was computed with; `None` = not yet priced.
     pub price_version: Option<i64>,
+    /// Version of the parser that produced the stored values (0 = written
+    /// before parser versions were recorded).
+    pub parser_version: u32,
+}
+
+/// Where a database lives; readers open the same target.
+#[derive(Debug, Clone)]
+pub(crate) enum Target {
+    File(PathBuf),
+    /// A named shared-cache in-memory database (`file:…?mode=memory&cache=shared`).
+    Memory(String),
 }
 
 pub struct Store {
-    pub(crate) conn: Connection,
-    path: Option<PathBuf>,
+    conn: Connection,
+    target: Target,
 }
 
 impl std::fmt::Debug for Store {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Store").field("path", &self.path).finish()
+        f.debug_struct("Store")
+            .field("target", &self.target)
+            .finish()
     }
 }
 
@@ -92,12 +127,25 @@ fn from_db(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
 }
 
-/// Column list matching [`stored_event_from_row`].
-pub(crate) const EVENT_COLUMNS: &str = "source_id, dedup_key, ts_utc, model, session_id, cwd, \
-     project, input, output, reasoning, cache_read, cache_write_5m, cache_write_1h, cost_usd, \
-     price_version";
+/// Token counts as they will be stored (each field capped at `i64::MAX`).
+fn clamp_tokens(t: &TokenBreakdown) -> TokenBreakdown {
+    let c = |n: u64| from_db(to_db(n));
+    TokenBreakdown {
+        input: c(t.input),
+        output: c(t.output),
+        reasoning: c(t.reasoning),
+        cache_read: c(t.cache_read),
+        cache_write_5m: c(t.cache_write_5m),
+        cache_write_1h: c(t.cache_write_1h),
+    }
+}
 
-pub(crate) fn stored_event_from_row(r: &Row<'_>) -> rusqlite::Result<StoredEvent> {
+/// Column list matching [`stored_event_from_row`].
+const EVENT_COLUMNS: &str = "source_id, dedup_key, ts_utc, model, session_id, cwd, \
+     project, input, output, reasoning, cache_read, cache_write_5m, cache_write_1h, cost_usd, \
+     price_version, parser_version";
+
+fn stored_event_from_row(r: &Row<'_>) -> rusqlite::Result<StoredEvent> {
     let source_id: String = r.get(0)?;
     let source = SourceKind::from_id(&source_id).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -124,7 +172,14 @@ pub(crate) fn stored_event_from_row(r: &Row<'_>) -> rusqlite::Result<StoredEvent
         },
         cost_usd: r.get(13)?,
         price_version: r.get(14)?,
+        parser_version: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(0),
     })
+}
+
+fn configure(conn: &Connection) -> Result<()> {
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+    Ok(())
 }
 
 impl Store {
@@ -142,25 +197,42 @@ impl Store {
         conn.busy_timeout(BUSY_TIMEOUT)?;
         // journal_mode returns a row, so it can't go through execute_batch.
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
-        Self::init(conn, Some(path.to_path_buf()))
+        Self::init(conn, Target::File(path.to_path_buf()))
     }
 
-    /// A private in-memory database (tests, previews).
+    /// A private in-memory database (tests, previews). It is a named
+    /// shared-cache database so [`Store::reader`] can open it too; it lives
+    /// while any connection to it (the store or a reader) is open.
     pub fn open_in_memory() -> Result<Store> {
-        Self::init(Connection::open_in_memory()?, None)
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let uri = format!(
+            "file:agentbar-mem-{}-{}?mode=memory&cache=shared",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        );
+        let conn = Connection::open(&uri)?;
+        Self::init(conn, Target::Memory(uri))
     }
 
-    fn init(mut conn: Connection, path: Option<PathBuf>) -> Result<Store> {
-        conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+    fn init(mut conn: Connection, target: Target) -> Result<Store> {
+        configure(&conn)?;
         migrations::migrate(&mut conn)?;
-        let store = Store { conn, path };
+        let store = Store { conn, target };
         store.seed_sources()?;
         Ok(store)
     }
 
     /// Database file path; `None` for in-memory stores.
     pub fn path(&self) -> Option<&Path> {
-        self.path.as_deref()
+        match &self.target {
+            Target::File(p) => Some(p),
+            Target::Memory(_) => None,
+        }
+    }
+
+    /// A new query handle on the same database (see [`Reader`]).
+    pub fn reader(&self) -> Result<Reader> {
+        Reader::open_target(self.target.clone())
     }
 
     pub fn schema_version(&self) -> Result<u32> {
@@ -184,34 +256,7 @@ impl Store {
 
     /// All known sources, in [`SourceKind::ALL`] order.
     pub fn sources(&self) -> Result<Vec<SourceRow>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, display_name, enabled, detected_at FROM source")?;
-        let mut rows: Vec<SourceRow> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, bool>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
-                ))
-            })?
-            .filter_map(|row| match row {
-                Ok((id, display_name, enabled, detected_at)) => {
-                    SourceKind::from_id(&id).map(|kind| {
-                        Ok(SourceRow {
-                            kind,
-                            display_name,
-                            enabled,
-                            detected_at,
-                        })
-                    })
-                }
-                Err(e) => Some(Err(e)),
-            })
-            .collect::<rusqlite::Result<_>>()?;
-        rows.sort_by_key(|r| r.kind);
-        Ok(rows)
+        queries::sources(&self.conn)
     }
 
     pub fn source(&self, kind: SourceKind) -> Result<SourceRow> {
@@ -222,12 +267,7 @@ impl Store {
     }
 
     pub fn enabled_sources(&self) -> Result<Vec<SourceKind>> {
-        Ok(self
-            .sources()?
-            .into_iter()
-            .filter(|r| r.enabled)
-            .map(|r| r.kind)
-            .collect())
+        queries::enabled_sources(&self.conn)
     }
 
     pub fn is_enabled(&self, kind: SourceKind) -> Result<bool> {
@@ -271,6 +311,9 @@ impl Store {
     /// "Delete stored data"). The source row and its settings are kept; if the
     /// source is re-enabled, its current logs are ingested from scratch.
     /// Returns the number of events deleted.
+    ///
+    /// Prefer [`crate::Engine::delete_source_data`], which holds the ingest
+    /// lock so a concurrent ingest cannot re-add rows mid-delete.
     pub fn delete_source_data(&self, kind: SourceKind) -> Result<u64> {
         let tx = self.conn.unchecked_transaction()?;
         let n = tx.execute("DELETE FROM usage_event WHERE source_id = ?1", [kind.id()])?;
@@ -281,58 +324,31 @@ impl Store {
 
     // ---- events --------------------------------------------------------
 
-    /// Insert or merge events in one transaction. Returns the number of rows
-    /// inserted or changed.
+    /// Insert or merge events in one transaction, leaving new or changed
+    /// rows unpriced (`cost_usd`/`price_version` NULL) for [`Store::reprice`].
+    /// Returns the number of rows inserted or changed.
     ///
-    /// Merge rules for an existing `(source, dedup_key)`:
-    /// - token columns: per-field `MAX` (streaming duplicates, re-parses);
-    /// - `ts_utc`: `MIN` (the earliest sighting of the call);
-    /// - `model`, `session_id`, `cwd`, `project`: existing non-null value is
-    ///   kept, otherwise the new one is taken;
-    /// - if any token count grew, `cost_usd`/`price_version` are reset to NULL
-    ///   so the pricing pass recomputes them.
+    /// Duplicates of a stored `(source, dedup_key)` combine according to the
+    /// parser versions (newer replaces, equal merges, older is ignored); see
+    /// [`merge_tokens`] and the `merge` module docs for the exact rules.
     pub fn upsert_events(&self, events: &[EventRecord]) -> Result<u64> {
         let tx = self.conn.unchecked_transaction()?;
-        let changed = upsert_events_in(&tx, events)?;
+        let changed = upsert_events_in(&tx, events, None)?;
         tx.commit()?;
         Ok(changed)
     }
 
     pub fn get_event(&self, source: SourceKind, dedup_key: &str) -> Result<Option<StoredEvent>> {
-        Ok(self
-            .conn
-            .query_row(
-                &format!(
-                    "SELECT {EVENT_COLUMNS} FROM usage_event WHERE source_id = ?1 AND dedup_key = ?2"
-                ),
-                params![source.id(), dedup_key],
-                stored_event_from_row,
-            )
-            .optional()?)
+        get_event_in(&self.conn, source, dedup_key)
     }
 
     pub fn event_count(&self, source: Option<SourceKind>) -> Result<u64> {
-        let n: i64 = match source {
-            Some(k) => self.conn.query_row(
-                "SELECT COUNT(*) FROM usage_event WHERE source_id = ?1",
-                [k.id()],
-                |r| r.get(0),
-            )?,
-            None => self
-                .conn
-                .query_row("SELECT COUNT(*) FROM usage_event", [], |r| r.get(0))?,
-        };
-        Ok(n as u64)
+        queries::event_count(&self.conn, source)
     }
 
     /// `(min ts, max ts)` of a source's stored events.
     pub fn event_ts_bounds(&self, source: SourceKind) -> Result<Option<(i64, i64)>> {
-        let (lo, hi): (Option<i64>, Option<i64>) = self.conn.query_row(
-            "SELECT MIN(ts_utc), MAX(ts_utc) FROM usage_event WHERE source_id = ?1",
-            [source.id()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        Ok(lo.zip(hi))
+        queries::ts_bounds(&self.conn, &[source])
     }
 
     // ---- settings & meta ----------------------------------------------
@@ -358,64 +374,120 @@ impl Store {
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         set_kv(&self.conn, "meta", key, value)
     }
+
+    /// Run `sql` directly (test fixtures only).
+    #[cfg(test)]
+    pub(crate) fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<usize> {
+        Ok(self.conn.execute(sql, p)?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
+    }
 }
 
-pub(crate) fn upsert_events_in(conn: &Connection, events: &[EventRecord]) -> Result<u64> {
-    let mut stmt = conn.prepare_cached(
+fn get_event_in(
+    conn: &Connection,
+    source: SourceKind,
+    dedup_key: &str,
+) -> Result<Option<StoredEvent>> {
+    Ok(conn
+        .prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS} FROM usage_event WHERE source_id = ?1 AND dedup_key = ?2"
+        ))?
+        .query_row(params![source.id(), dedup_key], stored_event_from_row)
+        .optional()?)
+}
+
+/// Upsert `events` on `conn` (inside the caller's transaction). With
+/// `pricing`, every inserted or changed row is priced in the same statement,
+/// so committed rows always carry a cost; without it they are left NULL.
+pub(crate) fn upsert_events_in(
+    conn: &Connection,
+    events: &[EventRecord],
+    pricing: Option<&Pricing>,
+) -> Result<u64> {
+    let mut insert = conn.prepare_cached(
         "INSERT INTO usage_event (source_id, dedup_key, ts_utc, model, session_id, cwd, project,
-            input, output, reasoning, cache_read, cache_write_5m, cache_write_1h)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-         ON CONFLICT(source_id, dedup_key) DO UPDATE SET
-            ts_utc = MIN(ts_utc, excluded.ts_utc),
-            model = COALESCE(NULLIF(model, ''), excluded.model),
-            session_id = COALESCE(session_id, excluded.session_id),
-            cwd = COALESCE(cwd, excluded.cwd),
-            project = COALESCE(project, excluded.project),
-            cost_usd = CASE WHEN excluded.input > input OR excluded.output > output
-                OR excluded.reasoning > reasoning OR excluded.cache_read > cache_read
-                OR excluded.cache_write_5m > cache_write_5m
-                OR excluded.cache_write_1h > cache_write_1h
-                THEN NULL ELSE cost_usd END,
-            price_version = CASE WHEN excluded.input > input OR excluded.output > output
-                OR excluded.reasoning > reasoning OR excluded.cache_read > cache_read
-                OR excluded.cache_write_5m > cache_write_5m
-                OR excluded.cache_write_1h > cache_write_1h
-                THEN NULL ELSE price_version END,
-            input = MAX(input, excluded.input),
-            output = MAX(output, excluded.output),
-            reasoning = MAX(reasoning, excluded.reasoning),
-            cache_read = MAX(cache_read, excluded.cache_read),
-            cache_write_5m = MAX(cache_write_5m, excluded.cache_write_5m),
-            cache_write_1h = MAX(cache_write_1h, excluded.cache_write_1h)
-         WHERE excluded.ts_utc < ts_utc
-            OR excluded.input > input OR excluded.output > output
-            OR excluded.reasoning > reasoning OR excluded.cache_read > cache_read
-            OR excluded.cache_write_5m > cache_write_5m
-            OR excluded.cache_write_1h > cache_write_1h
-            OR (session_id IS NULL AND excluded.session_id IS NOT NULL)
-            OR (cwd IS NULL AND excluded.cwd IS NOT NULL)
-            OR (project IS NULL AND excluded.project IS NOT NULL)
-            OR (model = '' AND excluded.model != '')",
+            input, output, reasoning, cache_read, cache_write_5m, cache_write_1h,
+            cost_usd, price_version, parser_version)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
     )?;
+    let mut update = conn.prepare_cached(
+        "UPDATE usage_event SET ts_utc = ?3, model = ?4, session_id = ?5, cwd = ?6, project = ?7,
+            input = ?8, output = ?9, reasoning = ?10, cache_read = ?11, cache_write_5m = ?12,
+            cache_write_1h = ?13, cost_usd = ?14, price_version = ?15, parser_version = ?16
+         WHERE source_id = ?1 AND dedup_key = ?2",
+    )?;
+    let price = |model: &str, tokens: &TokenBreakdown| match pricing {
+        Some(p) => (p.cost(model, tokens), Some(p.version())),
+        None => (None, None),
+    };
     let mut changed = 0u64;
     for rec in events {
-        let e = &rec.event;
-        let t = &e.tokens;
-        changed += stmt.execute(params![
-            e.source.id(),
-            e.dedup_key,
-            e.ts_ms,
-            e.model,
-            e.session_id,
-            e.cwd,
-            rec.project,
+        let mut rec = std::borrow::Cow::Borrowed(rec);
+        let clamped = clamp_tokens(&rec.event.tokens);
+        if clamped != rec.event.tokens {
+            rec.to_mut().event.tokens = clamped;
+        }
+        let stored = get_event_in(conn, rec.event.source, &rec.event.dedup_key)?;
+        let row = match merge::decide(stored.as_ref(), &rec) {
+            merge::Outcome::Unchanged => continue,
+            merge::Outcome::Insert => {
+                let e = &rec.event;
+                let (cost, version) = price(&e.model, &e.tokens);
+                let t = &e.tokens;
+                insert.execute(params![
+                    e.source.id(),
+                    e.dedup_key,
+                    e.ts_ms,
+                    e.model,
+                    e.session_id,
+                    e.cwd,
+                    rec.project,
+                    to_db(t.input),
+                    to_db(t.output),
+                    to_db(t.reasoning),
+                    to_db(t.cache_read),
+                    to_db(t.cache_write_5m),
+                    to_db(t.cache_write_1h),
+                    cost,
+                    version,
+                    i64::from(rec.parser_version),
+                ])?;
+                changed += 1;
+                continue;
+            }
+            merge::Outcome::Update(row) => row,
+        };
+        let old = stored.expect("update implies a stored row");
+        let (cost, version) =
+            if row.tokens == old.tokens && row.model == old.model && old.price_version.is_some() {
+                (old.cost_usd, old.price_version)
+            } else {
+                price(&row.model, &row.tokens)
+            };
+        let t = &row.tokens;
+        update.execute(params![
+            row.source.id(),
+            row.dedup_key,
+            row.ts_ms,
+            row.model,
+            row.session_id,
+            row.cwd,
+            row.project,
             to_db(t.input),
             to_db(t.output),
             to_db(t.reasoning),
             to_db(t.cache_read),
             to_db(t.cache_write_5m),
             to_db(t.cache_write_1h),
-        ])? as u64;
+            cost,
+            version,
+            i64::from(row.parser_version),
+        ])?;
+        changed += 1;
     }
     Ok(changed)
 }

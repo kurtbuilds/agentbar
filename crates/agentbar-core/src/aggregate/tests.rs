@@ -1,6 +1,6 @@
 use super::*;
 use crate::model::UsageEvent;
-use crate::store::EventRecord;
+use crate::store::{EventRecord, Store};
 use chrono::TimeZone;
 use chrono_tz::America::Los_Angeles;
 
@@ -61,11 +61,11 @@ fn put(store: &Store, evs: &[Ev<'_>]) {
                     },
                 },
                 project: e.project.map(Into::into),
+                parser_version: 1,
             }])
             .unwrap();
         store
-            .conn
-            .execute(
+            .exec(
                 "UPDATE usage_event SET cost_usd = ?1, price_version = 1 WHERE dedup_key = ?2",
                 rusqlite::params![e.cost, key],
             )
@@ -283,7 +283,7 @@ fn weekday_avg_counts_active_days_only_and_skips_today() {
             ev(la(2026, 12, 7, 10, 0), 1.0),
         ],
     );
-    let w = weekday_avg(&s, &overall(), &boundary(), now()).unwrap();
+    let w = weekday_avg(&s, &overall(), &boundary(), now(), Metric::Cost).unwrap();
     assert_eq!(w.len(), 7);
     assert_eq!(w[0].weekday, 0);
     assert_eq!((w[0].avg_cost_usd, w[0].active_days), (1.0, 1));
@@ -430,4 +430,158 @@ fn by_model_rows() {
             (SourceKind::Codex, "x", 0.5)
         ]
     );
+}
+
+#[test]
+fn summary_ignores_the_range_filter() {
+    let s = Store::open_in_memory().unwrap();
+    put(
+        &s,
+        &[
+            ev(la(2026, 12, 9, 10, 0), 1.0),
+            ev(la(2026, 12, 7, 9, 0), 2.0),
+            ev(la(2025, 6, 1, 9, 0), 4.0),
+        ],
+    );
+    let b = boundary();
+    let full = summary(&s, &overall(), &b, now()).unwrap();
+    // A range that excludes everything (or only part) changes nothing:
+    // today/week/month are calendar periods, all_time is all time.
+    for f in [
+        range(Some(date(2026, 1, 1)), Some(date(2026, 1, 2))),
+        range(Some(date(2026, 12, 8)), None),
+    ] {
+        assert_eq!(summary(&s, &f, &b, now()).unwrap(), full);
+    }
+    assert_eq!(full.all_time.cost_usd, 7.0);
+    assert_eq!(full.this_week.cost_usd, 3.0);
+    assert_eq!(full.first_event_ms, Some(la(2025, 6, 1, 9, 0)));
+}
+
+#[test]
+fn summary_week_spanning_a_month_start() {
+    let s = Store::open_in_memory().unwrap();
+    // Tue 2026-12-01 is in the same ISO week as Mon 2026-11-30.
+    put(
+        &s,
+        &[
+            ev(la(2026, 11, 30, 10, 0), 1.0),
+            ev(la(2026, 12, 1, 10, 0), 2.0),
+            ev(la(2026, 11, 29, 10, 0), 4.0),
+        ],
+    );
+    let sum = summary(&s, &overall(), &boundary(), la(2026, 12, 2, 12, 0)).unwrap();
+    assert_eq!(sum.today.cost_usd, 0.0);
+    assert_eq!(sum.this_week.cost_usd, 3.0);
+    assert_eq!(sum.this_month.cost_usd, 2.0);
+    assert_eq!(sum.all_time.cost_usd, 7.0);
+}
+
+#[test]
+fn weekday_avg_active_days_follow_the_metric() {
+    let s = Store::open_in_memory().unwrap();
+    put(
+        &s,
+        &[
+            // Mon Nov 30: priced. Mon Dec 7: entirely unpriced.
+            ev(la(2026, 11, 30, 10, 0), 4.0),
+            Ev {
+                cost: None,
+                ..ev(la(2026, 12, 7, 10, 0), 0.0)
+            },
+        ],
+    );
+    let b = boundary();
+    let cost = weekday_avg(&s, &overall(), &b, now(), Metric::Cost).unwrap();
+    // In $ the unpriced Monday is not active (it would halve the average).
+    assert_eq!((cost[0].active_days, cost[0].avg_cost_usd), (1, 4.0));
+    assert_eq!(cost[0].avg_metric_tokens, 10.0);
+    let tokens = weekday_avg(&s, &overall(), &b, now(), Metric::Tokens).unwrap();
+    assert_eq!((tokens[0].active_days, tokens[0].avg_cost_usd), (2, 2.0));
+    assert_eq!(tokens[0].avg_metric_tokens, 10.0);
+    // Same rule as the gauge.
+    let a = Amount {
+        events: 3,
+        unpriced_tokens: 30,
+        tokens: TokenBreakdown {
+            input: 30,
+            ..Default::default()
+        },
+        ..Amount::default()
+    };
+    assert!(!is_active(&a, Metric::Cost));
+    assert!(is_active(&a, Metric::Tokens));
+}
+
+#[test]
+fn reader_and_store_agree() {
+    let s = Store::open_in_memory().unwrap();
+    put(
+        &s,
+        &[
+            ev(la(2026, 12, 9, 10, 0), 1.0),
+            Ev {
+                source: SourceKind::Codex,
+                project: Some("/w/a"),
+                session: Some("s"),
+                ..ev(la(2026, 12, 1, 23, 50), 2.0)
+            },
+            // DST fall-back hour (logical Oct 31), and 03:59 on Nov 2 (logical Nov 1).
+            ev(la(2026, 11, 1, 1, 30) + 3_600_000, 4.0),
+            ev(la(2026, 11, 2, 3, 59), 8.0),
+        ],
+    );
+    let r = s.reader().unwrap();
+    let b = boundary();
+    let f = overall();
+    assert_eq!(
+        summary(&s, &f, &b, now()).unwrap(),
+        summary(&r, &f, &b, now()).unwrap()
+    );
+    assert_eq!(
+        daily(&s, &f, &b, now()).unwrap(),
+        daily(&r, &f, &b, now()).unwrap()
+    );
+    assert_eq!(
+        weekly(&s, &f, &b, now()).unwrap(),
+        weekly(&r, &f, &b, now()).unwrap()
+    );
+    assert_eq!(
+        projects(&s, &f, &b, Metric::Cost).unwrap(),
+        projects(&r, &f, &b, Metric::Cost).unwrap()
+    );
+    let d = daily(
+        &r,
+        &range(Some(date(2026, 11, 1)), Some(date(2026, 11, 1))),
+        &b,
+        now(),
+    )
+    .unwrap();
+    assert_eq!(d[0].amount.cost_usd, 8.0);
+}
+
+#[test]
+fn half_hour_timezones_bucket_correctly() {
+    // India (+05:30) and Nepal (+05:45): day edges fall on 15-minute marks.
+    for tz in [chrono_tz::Asia::Kolkata, chrono_tz::Asia::Kathmandu] {
+        let s = Store::open_in_memory().unwrap();
+        let b = DayBoundary::new(tz, 4);
+        let start = b.day_start_ms(date(2026, 12, 8));
+        put(
+            &s,
+            &[ev(start - 1, 1.0), ev(start, 2.0), ev(start + 899_999, 4.0)],
+        );
+        let d = daily(
+            &s,
+            &range(Some(date(2026, 12, 7)), Some(date(2026, 12, 8))),
+            &b,
+            start,
+        )
+        .unwrap();
+        assert_eq!(
+            d.iter().map(|p| p.amount.cost_usd).collect::<Vec<_>>(),
+            vec![1.0, 6.0],
+            "{tz}"
+        );
+    }
 }

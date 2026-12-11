@@ -78,6 +78,18 @@ const CLAUDE_FAMILY_TOKENS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
 /// (tier and variant suffixes: `-high`, `-thinking`, `-codex-max-xhigh`).
 const MAX_SUFFIX_STRIP_SEGMENTS: usize = 4;
 
+/// Trailing segments that name a reasoning effort or an agent variant billed
+/// at the base model's rates, and so may be stripped to find a price.
+///
+/// This is an allowlist on purpose: size words (`mini`, `nano`, `lite`,
+/// `pro`, `flash`, `haiku`, …) name a *different, differently priced* model,
+/// so `o3-mini-high` must not fall back to `o3` (up to 9x overpriced). An id
+/// whose remaining suffix is not listed here stays unpriced unless it
+/// matches exactly. Date stamps are stripped separately (`strip_date_suffix`).
+const STRIPPABLE_SUFFIXES: &[&str] = &[
+    "high", "low", "medium", "xhigh", "minimal", "none", "extra", "thinking", "codex", "max",
+];
+
 fn alias(id: &str) -> Option<&'static str> {
     ALIASES.iter().find(|(k, _)| *k == id).map(|(_, v)| *v)
 }
@@ -126,13 +138,10 @@ fn resolve_canonical(id: &str, has: &dyn Fn(&str) -> bool) -> Option<String> {
     let parts: Vec<&str> = id.split('-').collect();
     let max_strip = parts.len().saturating_sub(1).min(MAX_SUFFIX_STRIP_SEGMENTS);
     for strip in 0..=max_strip {
-        // Only strip word-like segments (`high`, `codex`, `thinking`), never
-        // version numbers, and never down to a bare family name.
-        if strip > 0
-            && !parts[parts.len() - strip]
-                .bytes()
-                .any(|b| b.is_ascii_alphabetic())
-        {
+        // Only strip known effort/variant words (`high`, `codex`, `thinking`),
+        // never version numbers or size words, and never down to a bare
+        // family name.
+        if strip > 0 && !STRIPPABLE_SUFFIXES.contains(&parts[parts.len() - strip]) {
             break;
         }
         let cand = parts[..parts.len() - strip].join("-");
