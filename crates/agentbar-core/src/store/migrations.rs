@@ -142,6 +142,21 @@ pub(super) const MIGRATIONS: &[&str] = &[
     SELECT DISTINCT strftime('%Y-%m', ts_utc / 1000, 'unixepoch') FROM usage_event
     WHERE origin_machine = (SELECT value FROM setting WHERE key = 'machine_id');
     "#,
+    // v5 — archive pull (SPEC §4.1 "Pull"): `archive_file` remembers each
+    // snapshot as last seen (size, modified time) so a pull only imports
+    // files that changed. `error` (additive): why the file could not be
+    // imported; it is not retried until it changes.
+    r#"
+    CREATE TABLE archive_file (
+        key TEXT PRIMARY KEY,
+        machine_id TEXT NOT NULL,
+        month TEXT NOT NULL,
+        size INTEGER,
+        modified_ms INTEGER,
+        imported_at INTEGER,
+        error TEXT
+    );
+    "#,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

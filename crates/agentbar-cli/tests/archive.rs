@@ -85,6 +85,31 @@ fn push_then_status() {
 }
 
 #[test]
+fn pull_restores_into_an_empty_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("old.sqlite");
+    let new = dir.path().join("new.sqlite");
+    let dest = dir.path().join("AgentBar");
+    let dest_arg = dest.to_str().unwrap();
+    seed(&old);
+    assert!(agentbar(&old, &["archive", "push", "--dest", dest_arg]).0);
+
+    let (ok, out, err) = agentbar(&new, &["archive", "pull", "--dest", dest_arg]);
+    assert!(ok, "{err}");
+    assert!(out.contains("Imported 2 of 2 snapshot(s)"), "{out}");
+    assert!(out.contains("2 event(s) added"), "{out}");
+    assert_eq!(Store::open(&new).unwrap().event_count(None).unwrap(), 2);
+
+    let (ok, out, _) = agentbar(&new, &["archive", "pull", "--dest", dest_arg]);
+    assert!(ok);
+    assert!(out.contains("Imported 0 of 2 snapshot(s)"), "{out}");
+    assert!(out.contains("(2 unchanged), 0 event(s)"), "{out}");
+    let (_, out, _) = agentbar(&new, &["archive", "status", "--dest", dest_arg]);
+    assert!(out.contains("Last pull:    2"), "{out}");
+    assert!(out.contains("Local events: 2"), "{out}");
+}
+
+#[test]
 fn push_to_an_unavailable_destination_fails() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("agentbar.sqlite");

@@ -12,10 +12,14 @@
 //!
 //! [`crate::Engine::archive_push`] rewrites the snapshots of the months marked
 //! dirty since the last push (see `store::archive`), with only the rows this
-//! machine owns (`origin_machine`).
+//! machine owns (`origin_machine`). [`crate::Engine::archive_pull`] imports
+//! the other machines' snapshots that changed since the last pull, and is
+//! also how history is restored into an empty database.
 
+mod pull;
 mod sink;
 
+pub use pull::{PullIssue, PullReport};
 pub use sink::{ArchiveSink, FolderSink, GetOutcome, ObjectMeta};
 
 use crate::ingest::{Engine, IngestError, now_ms};
@@ -203,6 +207,12 @@ pub struct ArchiveStatus {
     pub last_ingest_ms: Option<i64>,
     /// Months not yet pushed.
     pub dirty_months: Vec<String>,
+    /// Events in the local database. With `0` and machines in the archive,
+    /// the app offers "Restore history" (a pull).
+    pub local_events: u64,
+    /// Snapshots the last pulls could not import (`(key, error)`); they are
+    /// retried once they change.
+    pub import_errors: Vec<(String, String)>,
     /// Machine folders in the archive, by id.
     pub machines: Vec<ArchiveMachine>,
 }
@@ -389,6 +399,12 @@ impl Engine {
             last_error_ms: setting_ms(store, keys::LAST_ERROR_MS)?,
             last_ingest_ms: store.meta("last_ingest")?.and_then(|v| v.parse().ok()),
             dirty_months: store.dirty_months()?,
+            local_events: store.event_count(None)?,
+            import_errors: store
+                .archive_file_errors()?
+                .into_iter()
+                .map(|f| (f.key, f.error.unwrap_or_default()))
+                .collect(),
             ..Default::default()
         };
         if status.available {

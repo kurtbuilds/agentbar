@@ -4,35 +4,71 @@ use crate::store::{EventRecord, Origin};
 use rusqlite::Connection;
 
 /// 2023-11-14T22:13:20Z.
-const NOV: i64 = 1_700_000_000_000;
+pub(super) const NOV: i64 = 1_700_000_000_000;
 /// 2023-12-15.
-const DEC: i64 = NOV + 31 * 86_400_000;
+pub(super) const DEC: i64 = NOV + 31 * 86_400_000;
 
 const PRICED: &str = r#"{"anthropic": {"models": {"m": {"cost": {"input": 1, "output": 1}}}}}"#;
 
-struct Mac {
-    _dir: tempfile::TempDir,
-    engine: Engine,
+/// A simulated Mac: its own database and a log folder read by the ingest
+/// tests' `FakeParser` (lines `<key> <ts offset from NOV> <input>`).
+pub(super) struct Mac {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) engine: Engine,
 }
 
 impl Mac {
-    fn new() -> Mac {
+    pub(super) fn new() -> Mac {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open(dir.path().join("agentbar.sqlite")).unwrap();
-        let engine = Engine::new(store, vec![], Env::default()).unwrap();
-        Mac { _dir: dir, engine }
+        std::fs::create_dir_all(dir.path().join("logs")).unwrap();
+        let engine = Mac::open(dir.path());
+        Mac { dir, engine }
     }
 
-    fn store(&self) -> &Store {
+    fn open(dir: &Path) -> Engine {
+        let parser = crate::ingest::tests::FakeParser {
+            kind: SourceKind::Claude,
+            version: 1,
+            roots: vec![dir.join("logs")],
+            calls: Default::default(),
+        };
+        let store = Store::open(dir.join("agentbar.sqlite")).unwrap();
+        Engine::new(store, vec![Box::new(parser)], Env::default()).unwrap()
+    }
+
+    /// The Mac loses its database (its logs stay).
+    pub(super) fn lose_db(self) -> Mac {
+        let Mac { dir, engine } = self;
+        drop(engine);
+        for name in [
+            "agentbar.sqlite",
+            "agentbar.sqlite-wal",
+            "agentbar.sqlite-shm",
+        ] {
+            let _ = std::fs::remove_file(dir.path().join(name));
+        }
+        let engine = Mac::open(dir.path());
+        Mac { dir, engine }
+    }
+
+    pub(super) fn log(&self, name: &str, lines: &str) {
+        std::fs::write(self.dir.path().join("logs").join(name), lines).unwrap();
+    }
+
+    pub(super) fn store(&self) -> &Store {
         self.engine.store()
     }
 
-    fn id(&self) -> String {
+    pub(super) fn id(&self) -> String {
         self.store().machine_id().to_string()
     }
 
-    fn push(&self, sink: &dyn ArchiveSink) -> Result<PushReport> {
+    pub(super) fn push(&self, sink: &dyn ArchiveSink) -> Result<PushReport> {
         self.engine.archive_push(sink, &info())
+    }
+
+    pub(super) fn pull(&self, sink: &dyn ArchiveSink) -> PullReport {
+        self.engine.archive_pull(sink).unwrap()
     }
 }
 
@@ -44,7 +80,7 @@ fn info() -> MachineInfo {
     }
 }
 
-fn ev(key: &str, ts: i64, input: u64) -> EventRecord {
+pub(super) fn ev(key: &str, ts: i64, input: u64) -> EventRecord {
     EventRecord {
         event: UsageEvent {
             source: SourceKind::Claude,
@@ -70,16 +106,16 @@ fn foreign(machine: &str) -> Origin {
     }
 }
 
-fn folder() -> (tempfile::TempDir, FolderSink) {
+pub(super) fn folder() -> (tempfile::TempDir, FolderSink) {
     let dir = tempfile::tempdir().unwrap();
     let sink = FolderSink::new(dir.path().join("AgentBar"));
     (dir, sink)
 }
 
 /// `(dedup_key, input)` rows and the meta of a snapshot file.
-type Snapshot = (Vec<(String, i64)>, Vec<(String, String)>);
+type SnapshotRows = (Vec<(String, i64)>, Vec<(String, String)>);
 
-fn read_snapshot(path: &Path) -> Snapshot {
+fn read_snapshot_file(path: &Path) -> SnapshotRows {
     let c = Connection::open(path).unwrap();
     let rows = c
         .prepare("SELECT dedup_key, input FROM usage_event ORDER BY dedup_key")
@@ -100,7 +136,7 @@ fn read_snapshot(path: &Path) -> Snapshot {
 
 fn snapshot_keys(sink: &FolderSink, mac: &Mac) -> Vec<(String, i64)> {
     let path = sink.root().join(snapshot_key(&mac.id(), "2023-11"));
-    read_snapshot(&path).0
+    read_snapshot_file(&path).0
 }
 
 #[test]
@@ -167,7 +203,7 @@ fn push_exports_only_owned_rows_of_dirty_months() {
     assert_eq!(r.rows_exported, 3);
     assert!(s.dirty_months().unwrap().is_empty());
     let id = mac.id();
-    let (rows, meta) = read_snapshot(&sink.root().join(snapshot_key(&id, "2023-11")));
+    let (rows, meta) = read_snapshot_file(&sink.root().join(snapshot_key(&id, "2023-11")));
     assert_eq!(rows, [("a".to_string(), 1), ("b".to_string(), 2)]);
     let meta: std::collections::HashMap<_, _> = meta.into_iter().collect();
     assert_eq!(meta["format"], "1");

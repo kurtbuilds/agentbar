@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub use archive::SNAPSHOT_FORMAT;
+pub use archive::{ArchiveFile, SNAPSHOT_FORMAT, Snapshot, read_snapshot};
 pub use cursor::FileCursor;
 pub use merge::merge_tokens;
 pub use migrations::SCHEMA_VERSION;

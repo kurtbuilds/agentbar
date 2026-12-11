@@ -201,13 +201,17 @@ AgentBar/
 - A push holds the ingest lock from the first export to the last upload, so no row changes between a month's export and clearing its mark. A month stays dirty if its upload fails. A dirty month that has no owned rows and never had a snapshot gets no file; one that had a snapshot is rewritten (empty if needed).
 - Each push also writes `archive.json` if it is missing (and refuses a newer `format`) and rewrites `machine.json`.
 
-**Pull.** At launch, hourly, and when the destination changes on disk: for every machine folder, import snapshot files whose size or modified time differ from `archive_file`. Rows go through the normal store merge (§4 upsert rules), so re-importing is harmless.
+**Pull.** At launch, hourly, and when the destination changes on disk: for every other machine's folder, import snapshot files whose size or modified time differ from `archive_file`. Rows go through the normal store merge (§4 upsert rules) with the snapshot's machine as the claimed owner, so re-importing is harmless.
+- This machine's own current folder is skipped, because its rows originate here.
+- Each file is copied to a local temp path and fully validated before anything is written: `PRAGMA quick_check`, `snapshot_meta` format, machine id and month matching the key, and a row count equal to `snapshot_meta.rows`. A snapshot is imported whole, in one transaction together with its `archive_file` row, or not at all. Rows with an unknown source or an implausible timestamp are skipped and counted.
+- A bad file (not SQLite, truncated, misfiled, newer format) is reported and recorded in `archive_file.error`. It is not retried until its size or modified time changes, and it does not fail the pull. A failed download is reported and retried next time. Only an unavailable destination or an unreadable listing fails the pull.
+- Downloads and validation run without the ingest lock. The lock is held per snapshot, only while its rows are written.
 
 **Cross-Mac dedupe.** Dedup keys are global, not per machine: Claude `message.id:requestId`, Codex `session_id:total_tokens`, Antigravity response id. A chat that was moved or synced to another Mac produces the same keys there, so it is stored once. `origin_machine` is the row's owner, used for a per-Mac breakdown and for deciding who exports it. A row ingested from a local log is claimed by this machine at ingest; an imported row carries the snapshot's machine. When several machines claim the same row, the **smallest `machine_id` wins**. Every Mac applies that rule to the same claims, so they converge on one owner without coordination. (An earlier draft said "the machine that archived it first"; that order cannot be observed reliably across Macs, so only the tie-break rule is kept.) A Mac hands a row off only after importing the new owner's snapshot that contains it, so the row is always in at least one snapshot.
 
-**Restore.** If the local DB is empty and the destination holds an archive, onboarding offers "Restore history (N Macs, since May 2026)" and imports everything before the first scan of local logs. The same applies after the local DB is deleted on an existing Mac.
+**Restore.** If the local DB is empty and the destination holds an archive, onboarding offers "Restore history (N Macs, since May 2026)" and imports everything before the first scan of local logs. The same applies after the local DB is deleted on an existing Mac. A restore is simply a pull into an empty database. The new database has a new `machine_id`, so the Mac's own old folder is imported like any other machine's. `ArchiveStatus` reports `local_events` and the machines found, which is enough to make the offer.
 
-**iCloud specifics.** With "Optimize Mac Storage", files can be evicted to `.icloud` placeholders. `get` reports `NotLocal`; the app asks the system to download them (`FileManager.startDownloadingUbiquitousItem`) and the next pull retries. Pushes don't depend on download state.
+**iCloud specifics.** With "Optimize Mac Storage", files can be evicted to `.icloud` placeholders. `list` reports them as not local and `get` reports `NotLocal`. The pull lists their keys in `PullReport.not_local` without recording them, the app asks the system to download them (`FileManager.startDownloadingUbiquitousItem`), and the next pull retries. Pushes don't depend on download state.
 
 **Rebuild without loss.** Locally ingested events record `origin_file` (16 hex digits of FNV-1a over the canonical log path). The first log a row was seen in is kept; an imported row gets one when the same call is found in a local log. `rebuild_source` deletes only rows whose origin file is among the source's logs currently on disk, then re-ingests those files. Rows from deleted logs, rows imported from the archive, and rows stored before schema v3 that have not been re-parsed since (`origin_file` NULL) are untouched. A disabled source is not rebuilt.
 
@@ -223,7 +227,8 @@ Schema additions:
 ALTER TABLE usage_event ADD COLUMN origin_machine TEXT;  -- owner; existing rows: this machine
 ALTER TABLE usage_event ADD COLUMN origin_file TEXT;     -- hash of the log path; NULL for imported rows
 CREATE TABLE archive_file (key TEXT PRIMARY KEY, machine_id TEXT NOT NULL,
-  month TEXT NOT NULL, size INTEGER, modified_ms INTEGER, imported_at INTEGER);
+  month TEXT NOT NULL, size INTEGER, modified_ms INTEGER, imported_at INTEGER,
+  error TEXT);                                               -- why it could not be imported
 CREATE TABLE archive_dirty_month (month TEXT PRIMARY KEY);   -- 'YYYY-MM' (UTC)
 ```
 

@@ -6,20 +6,20 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-type Calls = Arc<Mutex<Vec<(String, Option<Resume>)>>>;
+pub(crate) type Calls = Arc<Mutex<Vec<(String, Option<Resume>)>>>;
 
 /// Event times in fixtures are offsets from this (2023-11-14), so they pass
 /// the ingest timestamp validation.
-const T0: i64 = 1_700_000_000_000;
+pub(crate) const T0: i64 = 1_700_000_000_000;
 
 /// Line format: `<key> <ts offset ms> <input> [cwd]`. `.jsonl` = AppendOnly,
 /// `.zst` = Immutable, `.db` = Rewritable with a `-wal` companion.
 /// A file whose first line is `BROKEN` is a format error. State counts lines.
-struct FakeParser {
-    kind: SourceKind,
-    version: u32,
-    roots: Vec<PathBuf>,
-    calls: Calls,
+pub(crate) struct FakeParser {
+    pub(crate) kind: SourceKind,
+    pub(crate) version: u32,
+    pub(crate) roots: Vec<PathBuf>,
+    pub(crate) calls: Calls,
 }
 
 impl SourceParser for FakeParser {
