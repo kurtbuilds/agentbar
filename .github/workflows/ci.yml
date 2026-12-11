@@ -21,3 +21,23 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+
+  app:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      # The app targets macOS 26, which needs the macOS 26+ SDK. Select the newest Xcode
+      # installed on the runner rather than relying on the image default.
+      - name: Select newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+      - run: brew install xcodegen
+      - run: xcodegen generate
+        working-directory: app
+      - run: >
+          xcodebuild -project AgentBar.xcodeproj -scheme AgentBar -configuration Debug
+          -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+        working-directory: app
