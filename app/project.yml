@@ -18,6 +18,12 @@ targets:
     platform: macOS
     sources:
       - path: AgentBar
+      # UniFFI bindings, written by scripts/build-xcframework.sh (`just core`).
+      - path: Generated
+    dependencies:
+      # The Rust core (static library + agentbarFFI module), from the same script.
+      - framework: AgentBarCore.xcframework
+        embed: false
     scheme:
       testTargets:
         - AgentBarTests

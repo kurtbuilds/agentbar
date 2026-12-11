@@ -205,6 +205,9 @@ pub struct ArchiveStatus {
     pub last_error_ms: Option<i64>,
     /// Unix ms of the last local ingest (`meta.last_ingest`).
     pub last_ingest_ms: Option<i64>,
+    /// The most recent stretch of 25+ days without an ingest, `(start, end)`
+    /// unix ms, reported for 30 days after it ended (see [`Engine::scan_gap`]).
+    pub scan_gap: Option<(i64, i64)>,
     /// Months not yet pushed.
     pub dirty_months: Vec<String>,
     /// Events in the local database. With `0` and machines in the archive,
@@ -326,6 +329,23 @@ impl Engine {
     /// ([`keys::LAST_PUSH_MS`] or [`keys::LAST_ERROR`]).
     pub fn archive_push(&self, sink: &dyn ArchiveSink, info: &MachineInfo) -> Result<PushReport> {
         let _lock = self.lock(true)?;
+        self.push_recorded(sink, info)
+    }
+
+    /// Like [`Engine::archive_push`], but returns [`IngestError::Busy`] (as
+    /// [`ArchiveError::Ingest`]) at once if an ingest holds the lock, so a
+    /// background push never stalls behind another process. Nothing is
+    /// recorded in that case; push again later.
+    pub fn try_archive_push(
+        &self,
+        sink: &dyn ArchiveSink,
+        info: &MachineInfo,
+    ) -> Result<PushReport> {
+        let _lock = self.lock(false)?;
+        self.push_recorded(sink, info)
+    }
+
+    fn push_recorded(&self, sink: &dyn ArchiveSink, info: &MachineInfo) -> Result<PushReport> {
         let result = self.push_locked(sink, info);
         self.record_archive_result(keys::LAST_PUSH_MS, &result)?;
         result
@@ -397,7 +417,8 @@ impl Engine {
             last_pull_ms: setting_ms(store, keys::LAST_PULL_MS)?,
             last_error: store.setting(keys::LAST_ERROR)?,
             last_error_ms: setting_ms(store, keys::LAST_ERROR_MS)?,
-            last_ingest_ms: store.meta("last_ingest")?.and_then(|v| v.parse().ok()),
+            last_ingest_ms: self.last_ingest_ms()?,
+            scan_gap: self.scan_gap(now_ms())?,
             dirty_months: store.dirty_months()?,
             local_events: store.event_count(None)?,
             import_errors: store
@@ -414,6 +435,67 @@ impl Engine {
             }
         }
         Ok(status)
+    }
+}
+
+/// What a destination holds, from [`Engine::archive_probe`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ArchiveProbe {
+    /// [`ArchiveSink::describe`].
+    pub destination: String,
+    pub available: bool,
+    /// Why the archive could not be listed, if `available` but listing failed.
+    pub list_error: Option<String>,
+    /// Machine folders found (this Mac's own folder has `is_self`).
+    pub machines: Vec<ArchiveMachine>,
+    /// Rows in the other machines' snapshots that are on this Mac: what a
+    /// restore would import (before cross-machine dedupe).
+    pub events: u64,
+    /// Other machines' snapshots whose content is not on this Mac yet.
+    pub not_local: u64,
+}
+
+impl ArchiveProbe {
+    /// The destination holds history from a machine other than this one.
+    pub fn has_archive(&self) -> bool {
+        self.machines.iter().any(|m| !m.is_self)
+    }
+}
+
+impl Engine {
+    /// Look at `sink` without choosing it or writing to it: is it reachable,
+    /// and does it hold an archive (for the restore offer)? Snapshots are
+    /// copied to a local scratch directory to count their rows. Does not
+    /// take the ingest lock.
+    pub fn archive_probe(&self, sink: &dyn ArchiveSink) -> Result<ArchiveProbe> {
+        let mut probe = ArchiveProbe {
+            destination: sink.describe(),
+            available: sink.available(),
+            ..Default::default()
+        };
+        if !probe.available {
+            return Ok(probe);
+        }
+        match list_machines(sink, self.store().machine_id()) {
+            Ok(m) => probe.machines = m,
+            Err(e) => {
+                probe.list_error = Some(e.to_string());
+                return Ok(probe);
+            }
+        }
+        let scratch = scratch_dir()?;
+        let tmp = scratch.path().join("probe.sqlite");
+        for m in probe.machines.iter().filter(|m| !m.is_self) {
+            probe.not_local += m.not_local;
+            for month in &m.months {
+                let key = snapshot_key(&m.machine_id, month);
+                if let Ok(GetOutcome::Downloaded) = sink.get(&key, &tmp) {
+                    probe.events += crate::store::snapshot_rows(&tmp).unwrap_or(0);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
+        }
+        Ok(probe)
     }
 }
 

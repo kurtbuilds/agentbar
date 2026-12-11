@@ -383,3 +383,52 @@ fn push_waits_for_a_running_ingest() {
     drop(held);
     assert_eq!(t.join().unwrap().months_written, ["2023-11"]);
 }
+
+#[test]
+fn try_push_reports_busy_instead_of_waiting() {
+    let mac = Mac::new();
+    let (_d, sink) = folder();
+    mac.store().upsert_events(&[ev("a", NOV, 1)]).unwrap();
+    let path = mac.store().path().unwrap().to_path_buf();
+    let other = Engine::new(Store::open(&path).unwrap(), vec![], Env::default()).unwrap();
+    let held = mac.engine.lock(true).unwrap();
+    let err = other.try_archive_push(&sink, &info()).unwrap_err();
+    assert!(
+        matches!(err, ArchiveError::Ingest(IngestError::Busy)),
+        "{err}"
+    );
+    // Busy is not a failure of the destination: nothing is recorded.
+    assert_eq!(mac.store().setting(keys::LAST_ERROR).unwrap(), None);
+    drop(held);
+    let r = other.try_archive_push(&sink, &info()).unwrap();
+    assert_eq!(r.months_written, ["2023-11"]);
+}
+
+#[test]
+fn probe_counts_other_machines_rows_without_writing() {
+    let a = Mac::new();
+    let (_d, sink) = folder();
+    let b = Mac::new();
+    // Nothing there yet: available (the parent exists), no archive, no writes.
+    let p = b.engine.archive_probe(&sink).unwrap();
+    assert!(p.available && !p.has_archive());
+    assert!(!sink.root().exists(), "probing must not create the folder");
+    a.store()
+        .upsert_events(&[ev("x", NOV, 1), ev("y", NOV, 1), ev("z", DEC, 1)])
+        .unwrap();
+    a.push(&sink).unwrap();
+    let p = b.engine.archive_probe(&sink).unwrap();
+    assert!(p.has_archive());
+    assert_eq!(p.machines.len(), 1);
+    assert_eq!(p.events, 3);
+    assert_eq!(p.not_local, 0);
+    // From the pushing Mac's view, its own folder is no archive to restore.
+    let own = a.engine.archive_probe(&sink).unwrap();
+    assert!(!own.has_archive());
+    assert_eq!(own.events, 0);
+    // An unreachable destination.
+    let dir = tempfile::tempdir().unwrap();
+    let off = FolderSink::new(dir.path().join("missing/AgentBar"));
+    let p = b.engine.archive_probe(&off).unwrap();
+    assert!(!p.available && p.machines.is_empty());
+}

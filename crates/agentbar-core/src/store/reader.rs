@@ -133,6 +133,11 @@ impl Reader {
         Queries::sources(self)
     }
 
+    /// A `setting` value as last committed.
+    pub fn setting(&self, key: &str) -> Result<Option<String>> {
+        self.with_conn(|c| super::get_kv(c, "setting", key))
+    }
+
     pub fn summary(&self, filter: &Filter, b: &DayBoundary, now_ms: i64) -> Result<Summary> {
         aggregate::summary(self, filter, b, now_ms)
     }

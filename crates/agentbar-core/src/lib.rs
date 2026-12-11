@@ -15,13 +15,14 @@ pub mod model;
 pub mod parser;
 pub mod pricing;
 pub mod query;
+pub mod settings;
 pub mod sources;
 pub mod store;
 pub mod time;
 
 pub use archive::{
-    ArchiveError, ArchiveSink, ArchiveStatus, FolderSink, GetOutcome, MachineInfo, ObjectMeta,
-    PullIssue, PullReport, PushReport,
+    ArchiveError, ArchiveProbe, ArchiveSink, ArchiveStatus, FolderSink, GetOutcome, MachineInfo,
+    ObjectMeta, PullIssue, PullReport, PushReport,
 };
 pub use ingest::{
     DetectedSource, Engine, IngestError, IngestIssue, IngestIssueKind, IngestReport,
@@ -34,5 +35,6 @@ pub use query::{
     Amount, DateRange, DayPoint, Filter, Gauge, GaugeMode, HeatCell, Metric, ProjectRow,
     SourceAmount, Summary, WeekPoint, WeekdayPoint,
 };
+pub use settings::Settings;
 pub use store::{Origin, Queries, Reader, Store, StoreError};
 pub use time::DayBoundary;

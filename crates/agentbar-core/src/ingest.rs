@@ -34,6 +34,22 @@ pub const MIN_EVENT_TS_MS: i64 = 1_420_070_400_000;
 /// How far in the future an event may be (clock skew between machines).
 pub const MAX_EVENT_FUTURE_MS: i64 = 2 * 86_400_000;
 
+/// An ingest that follows the previous one by at least this long records a
+/// scan gap (SPEC §4.1 "Health"): Claude Code may have deleted logs that
+/// AgentBar never read.
+pub const SCAN_GAP_MS: i64 = 25 * 86_400_000;
+
+/// How long after it ended a scan gap is still reported.
+pub const SCAN_GAP_REPORTED_FOR_MS: i64 = 30 * 86_400_000;
+
+/// `meta` keys of the last ingest and the last scan gap.
+pub mod meta_keys {
+    /// Unix ms when the last ingest finished.
+    pub const LAST_INGEST: &str = "last_ingest";
+    /// `"<start ms>,<end ms>"` of the most recent scan gap.
+    pub const SCAN_GAP: &str = "scan_gap";
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum IngestError {
     #[error(transparent)]
@@ -633,8 +649,7 @@ impl Engine {
         }
         report.events_repriced = self.store.reprice(&pricing)?;
         report.finished_ms = now_ms();
-        self.store
-            .set_meta("last_ingest", &report.finished_ms.to_string())?;
+        self.record_scan(report.finished_ms)?;
         Ok(report)
     }
 
@@ -745,9 +760,54 @@ impl Engine {
         Ok(())
     }
 
+    /// Record that an ingest finished at `finished_ms`, and a scan gap if
+    /// the previous one finished [`SCAN_GAP_MS`] or more before.
+    fn record_scan(&self, finished_ms: i64) -> Result<(), StoreError> {
+        if let Some(prev) = self
+            .last_ingest_ms()?
+            .filter(|p| finished_ms - p >= SCAN_GAP_MS)
+        {
+            self.store
+                .set_meta(meta_keys::SCAN_GAP, &format!("{prev},{finished_ms}"))?;
+        }
+        self.store
+            .set_meta(meta_keys::LAST_INGEST, &finished_ms.to_string())
+    }
+
+    /// Unix ms when the last ingest finished.
+    pub fn last_ingest_ms(&self) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .store
+            .meta(meta_keys::LAST_INGEST)?
+            .and_then(|v| v.parse().ok()))
+    }
+
+    /// The most recent stretch of [`SCAN_GAP_MS`] or more without an ingest,
+    /// as `(start, end)` unix ms, if it ended less than
+    /// [`SCAN_GAP_REPORTED_FOR_MS`] before `now_ms`.
+    pub fn scan_gap(&self, now_ms: i64) -> Result<Option<(i64, i64)>, StoreError> {
+        let Some(v) = self.store.meta(meta_keys::SCAN_GAP)? else {
+            return Ok(None);
+        };
+        let gap = v
+            .split_once(',')
+            .and_then(|(a, b)| Some((a.parse::<i64>().ok()?, b.parse::<i64>().ok()?)));
+        Ok(gap.filter(|&(_, end)| now_ms - end < SCAN_GAP_REPORTED_FOR_MS))
+    }
+
     /// Detection status of every source with a registered parser, without
     /// parsing anything. Records `detected_at` for sources found on disk.
     pub fn detected_sources(&self) -> Result<Vec<DetectedSource>, StoreError> {
+        self.detected_sources_with(true)
+    }
+
+    /// [`Engine::detected_sources`], optionally without counting files: with
+    /// `count_files == false` only the roots' existence is checked, which is
+    /// cheap enough for every UI refresh (`file_count` is then 0).
+    pub fn detected_sources_with(
+        &self,
+        count_files: bool,
+    ) -> Result<Vec<DetectedSource>, StoreError> {
         let now = now_ms();
         let mut out = Vec::new();
         for kind in self.kinds() {
@@ -758,7 +818,7 @@ impl Engine {
                         continue;
                     }
                     let exists = path.is_dir();
-                    let file_count = if exists {
+                    let file_count = if exists && count_files {
                         parser.discover_files(&path).len() as u64
                     } else {
                         0
