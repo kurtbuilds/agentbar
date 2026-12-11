@@ -13,6 +13,9 @@ Phase 1  three independent stacks, in parallel ─────────┼─
          Stack C: Swift app UI, mock data (C) F1 ← C1 ← C2 ← C3 ← C4 ← C5 ← C6
                                                          │
 Phase 2  integration (me, after A+B+C merge)  main ← I1 ← I2 ← … ← I8
+                                                         │
+Phase 3  archive (after A merges; S4 can start on mock data any time)
+         Stack S: durable history              main ← S1 ← S2 ← S3 ← S4 (← S5 later)
 ```
 
 The stacks are independent because **F2 freezes the contracts**: the shared Rust types, the `SourceParser` trait, and the query result structs. Stack B only produces `UsageEvent`s, Stack A only consumes them, and Stack C builds against a Swift `UsageProvider` protocol with mock data whose shapes mirror the F2 structs. None of them edit each other's files.
@@ -52,7 +55,7 @@ The stacks are independent because **F2 freezes the contracts**: the shared Rust
 | C3 `c3-window` | `NavigationSplitView`: sidebar (Overall plus sources with today badges), sidebar toggle, toolbar title and subtitle showing the current selection, global `$ \| Tokens` control, range menu, Refresh. |
 | C4 `c4-cards-charts` | Summary cards, day-of-week chart (baseline rule mark, today highlighted), weekly chart (52 weeks or all history; stacked by provider on Overall). |
 | C5 `c5-heatmap-projects` | Canvas heatmap with hover and a year picker; sortable projects table with share bars. |
-| C6 `c6-settings-onboarding` | Settings window (rollover hour, sources toggle/rename/delete, launch at login, price refresh), first-launch source opt-in sheet, empty states, Claude retention tip. |
+| C6 `c6-settings-onboarding` | Settings window (rollover hour, sources toggle/rename/delete, launch at login, price refresh), first-launch source opt-in sheet, empty states, Claude retention tip (replaced by archive notices in S4). |
 
 ## Phase 2: Integration (sequential; I do this after A, B and C are merged)
 
@@ -67,7 +70,20 @@ The stacks are independent because **F2 freezes the contracts**: the shared Rust
 | I7 `i7-app-wiring` | `RustUsageProvider` replaces the mock; `actor CoreService`; FSEvents watcher with a 2s debounce, a 5-minute timer and the manual Refresh. |
 | I8 `i8-polish` | models.dev daily refresh, launch at login enabled by default, final QA pass. |
 
-Total: 2 + 15 + 8 = 25 PRs.
+Total: 2 + 15 + 8 = 25 PRs for v1, plus the review-fix PRs A6/B5/C7, plus Stack S (S1–S4, I9).
+
+## Phase 3, Stack S: archive / durable history (SPEC §4.1, §9.6)
+
+S1–S3 are Rust and need Stack A's store, so they start once A is merged. S4 is Swift on mock data (like Stack C) and can run in parallel; I9 wires it up.
+
+| PR | Contents |
+|---|---|
+| S1 `s1-provenance` | `machine_id` setting; `usage_event.origin_machine`/`origin_file` columns and migration; ingest records `origin_file`; `rebuild_source` only deletes rows whose origin file is still on disk (fixes history loss). |
+| S2 `s2-archive-push` | `ArchiveSink` trait and `FolderSink` (covers iCloud Drive and any folder); monthly per-machine snapshot export via `VACUUM INTO` + atomic rename; `archive_dirty_month` tracking; `machine.json`; CLI `archive status`/`push`. |
+| S3 `s3-archive-pull` | Import other machines' snapshots incrementally (`archive_file`); restore into an empty DB; iCloud placeholder (`NotLocal`) handling; tests: two simulated Macs with a moved chat count once, re-import is a no-op, restore after DB loss matches the original. CLI `archive pull`. |
+| S4 `s4-archive-ui` | Onboarding destination step (iCloud default), Settings → Archive, Restore offer, window notices replacing the Claude retention tip; iCloud availability check and placeholder download. Mock provider first. |
+| I9 `i9-archive-wiring` | FFI for archive status/push/pull/destination; push after ingest (15 min debounce) and on quit; hourly pull; health warnings. |
+| S5 (later) | Web-service sink with client-side encryption. |
 
 ## Mechanics
 - **Stacking:** plain git plus `gh pr create --base <parent-branch>`. Each PR description links its parent and child and lists the whole stack.
