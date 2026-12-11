@@ -35,6 +35,7 @@ struct SummaryCards: View {
 }
 
 struct SummaryCard<Accessory: View>: View {
+    @Environment(AppModel.self) private var model
     let title: String
     let amount: UsageAmount
     let unit: DisplayUnit
@@ -58,7 +59,7 @@ struct SummaryCard<Accessory: View>: View {
                 .lineLimit(1)
             Spacer(minLength: 2)
             accessory
-            if amount.unpricedTokens > 0 {
+            if amount.unpricedTokens > 0 && model.settings.showUnpricedWarnings {
                 Label("Includes \(Fmt.tokens(Double(amount.unpricedTokens))) unpriced tokens", systemImage: "exclamationmark.circle")
                     .font(.caption2)
                     .lineLimit(2)

@@ -40,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         setUpStatusItem()
         observeGauge()
+        model.openSettings = { [weak self] in self?.showSettings(nil) }
         Task { await model.reload() }
         // Redraw once a minute: time-of-day mode advances and the logical day rolls over.
         minuteTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -49,10 +50,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(
             self, selector: #selector(windowWillClose(_:)), name: NSWindow.willCloseNotification, object: nil)
 
-        if ProcessInfo.processInfo.environment["AGENTBAR_OPEN_WINDOW"] == "1"
+        if model.showOnboarding  // first launch: show the source opt-in sheet
+            || ProcessInfo.processInfo.environment["AGENTBAR_OPEN_WINDOW"] == "1"
             || UserDefaults.standard.bool(forKey: "AgentBarOpenWindow")
         {
             showMainWindow(nil)
+        }
+        if UserDefaults.standard.bool(forKey: "AgentBarOpenSettings") {
+            showSettings(nil)
         }
         if UserDefaults.standard.bool(forKey: "AgentBarRingGallery") {
             showRingGallery()
@@ -147,6 +152,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func makeMainWindow() -> NSWindow {
         let hosting = NSHostingController(rootView: MainView().environment(model))
         hosting.sceneBridgingOptions = [.toolbars, .title]
+        // Don't let SwiftUI's ideal size drive the window; the user (and autosave) own its frame.
+        hosting.sizingOptions = []
         let window = NSWindow(contentViewController: hosting)
         window.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         window.title = "AgentBar"
