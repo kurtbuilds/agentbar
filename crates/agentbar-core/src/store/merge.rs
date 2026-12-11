@@ -14,8 +14,11 @@
 //!     timestamp wins (ties keep the stored value). `cwd` and `project` are
 //!     taken together, since the project is derived from the cwd.
 //! - **older parser** → the incoming copy is ignored.
+//!
+//! Provenance ([`super::Origin`]) combines independently of the parser
+//! version, see [`merge_origin`].
 
-use super::{EventRecord, StoredEvent};
+use super::{EventRecord, Origin, StoredEvent};
 use crate::model::TokenBreakdown;
 
 /// Merge two copies of the same model call produced by the same parser.
@@ -87,6 +90,8 @@ pub(crate) fn decide(stored: Option<&StoredEvent>, incoming: &EventRecord) -> Ou
         cost_usd: None,
         price_version: None,
         parser_version: incoming.parser_version,
+        origin_machine: old.origin_machine.clone(),
+        origin_file: old.origin_file.clone(),
     };
     match incoming.parser_version.cmp(&old.parser_version) {
         std::cmp::Ordering::Less => Outcome::Unchanged,
@@ -115,5 +120,23 @@ pub(crate) fn decide(stored: Option<&StoredEvent>, incoming: &EventRecord) -> Ou
                 Outcome::Update(Box::new(new))
             }
         }
+    }
+}
+
+/// Combine a row's provenance with the [`Origin`] of an incoming copy
+/// (SPEC §4.1 "Cross-Mac dedupe"):
+/// - `origin_machine`: the **smallest** machine id that claims the row. Every
+///   machine applies the same rule to the same set of claims, so they all
+///   converge on one owner, which is the only one that exports the row.
+/// - `origin_file`: the first local log the row was seen in is kept; an
+///   imported row (no file) picks up a file once the row is found locally.
+pub(crate) fn merge_origin(row: &mut StoredEvent, origin: &Origin) {
+    if let Some(m) = &origin.machine
+        && row.origin_machine.as_ref().is_none_or(|old| m < old)
+    {
+        row.origin_machine = Some(m.clone());
+    }
+    if row.origin_file.is_none() {
+        row.origin_file.clone_from(&origin.file);
     }
 }

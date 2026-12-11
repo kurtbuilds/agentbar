@@ -227,23 +227,37 @@ const FINGERPRINT_WINDOW: u64 = 64;
 /// old size.
 fn prefix_fingerprint(path: &Path, offset: u64) -> std::io::Result<i64> {
     let mut f = File::open(path)?;
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut feed = |bytes: &[u8]| {
-        for b in bytes {
-            hash ^= u64::from(*b);
-            hash = hash.wrapping_mul(0x100_0000_01b3);
-        }
-    };
-    feed(&offset.to_le_bytes());
-    let mut buf = vec![0u8; offset.min(FINGERPRINT_WINDOW) as usize];
-    f.read_exact(&mut buf)?;
-    feed(&buf);
+    let mut head = vec![0u8; offset.min(FINGERPRINT_WINDOW) as usize];
+    f.read_exact(&mut head)?;
     let tail = offset.saturating_sub(FINGERPRINT_WINDOW);
     f.seek(SeekFrom::Start(tail))?;
-    buf.resize((offset - tail) as usize, 0);
-    f.read_exact(&mut buf)?;
-    feed(&buf);
-    Ok((hash >> 1) as i64)
+    let mut end = vec![0u8; (offset - tail) as usize];
+    f.read_exact(&mut end)?;
+    let bytes = offset.to_le_bytes().into_iter().chain(head).chain(end);
+    Ok((fnv1a(bytes) >> 1) as i64)
+}
+
+/// 64-bit FNV-1a: stable across processes, platforms and Rust versions
+/// (unlike `std::hash`), which matters for values persisted in the DB.
+fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    hash
+}
+
+/// The `usage_event.origin_file` value of a log: a stable hash of its
+/// canonical path (or of the path as given if it cannot be resolved), as 16
+/// hex digits. A hash rather than the path, so the column is fixed-size and
+/// carries no path.
+pub fn origin_file_hash(path: &Path) -> String {
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    format!(
+        "{:016x}",
+        fnv1a(canonical.as_os_str().as_encoded_bytes().iter().copied())
+    )
 }
 
 /// What to do with one file.
@@ -488,13 +502,26 @@ impl Engine {
         })
     }
 
-    /// Delete every stored event and cursor of `kind`, then re-ingest it from
-    /// the logs currently on disk (if the source is enabled). The escape
-    /// hatch for dedup-key format changes (see [`crate::SourceParser`]).
-    /// Events whose logs are gone are lost.
+    /// Re-derive `kind`'s events from the logs currently on disk: delete the
+    /// rows whose origin log still exists, forget the source's cursors and
+    /// re-ingest it. The escape hatch for dedup-key format changes (see
+    /// [`crate::SourceParser`]).
+    ///
+    /// Rows whose log is gone, and rows with no origin log (imported from the
+    /// archive, or stored before origins were recorded and not re-parsed
+    /// since), are kept: they cannot be re-derived (SPEC §4.1 "Rebuild
+    /// without loss"). A disabled source is left untouched.
     pub fn rebuild_source(&self, kind: SourceKind) -> Result<IngestReport, IngestError> {
         let _lock = self.lock(true)?;
-        self.store.delete_source_data(kind)?;
+        if self.store.is_enabled(kind)? {
+            let on_disk: HashSet<String> = self
+                .discover(kind)
+                .files
+                .iter()
+                .map(|(_, file)| origin_file_hash(file))
+                .collect();
+            self.store.delete_events_from_files(kind, &on_disk)?;
+        }
         self.run(RunScope {
             full: true,
             only: Some(kind),
@@ -529,6 +556,29 @@ impl Engine {
             .collect()
     }
 
+    /// The existing roots of `kind` and every log file under them
+    /// (deduplicated by path, in discovery order) with the index of the
+    /// parser that handles it.
+    fn discover(&self, kind: SourceKind) -> Discovered {
+        let mut seen_files: HashSet<PathBuf> = HashSet::new();
+        let mut seen_roots: HashSet<PathBuf> = HashSet::new();
+        let mut found = Discovered::default();
+        for (i, parser) in self.parsers.iter().enumerate() {
+            if parser.kind() != kind {
+                continue;
+            }
+            for root in self.existing_roots(parser.as_ref(), &mut seen_roots) {
+                for file in parser.discover_files(&root) {
+                    if seen_files.insert(file.clone()) {
+                        found.files.push((i, file));
+                    }
+                }
+                found.roots.push(root);
+            }
+        }
+        found
+    }
+
     /// One run; the caller holds the ingest lock.
     fn run(&self, scope: RunScope) -> Result<IngestReport, IngestError> {
         let started_ms = now_ms();
@@ -554,22 +604,15 @@ impl Engine {
                 source: Some(kind),
                 ..Default::default()
             };
+            let found = self.discover(kind);
             let mut seen_files: HashSet<String> = HashSet::new();
-            let mut seen_roots: HashSet<PathBuf> = HashSet::new();
-            for parser in self.parsers.iter().filter(|p| p.kind() == kind) {
-                let roots = self.existing_roots(parser.as_ref(), &mut seen_roots);
-                for root in roots {
-                    for file in parser.discover_files(&root) {
-                        let key = file.to_string_lossy().into_owned();
-                        if !seen_files.insert(key.clone()) {
-                            continue;
-                        }
-                        sr.files_seen += 1;
-                        self.ingest_file(parser.as_ref(), &file, key, &mut ctx, &mut sr)?;
-                    }
-                    sr.roots_found.push(root);
-                }
+            for (i, file) in found.files {
+                let key = file.to_string_lossy().into_owned();
+                seen_files.insert(key.clone());
+                sr.files_seen += 1;
+                self.ingest_file(self.parsers[i].as_ref(), &file, key, &mut ctx, &mut sr)?;
             }
+            sr.roots_found = found.roots;
             if !sr.roots_found.is_empty() {
                 self.store.mark_detected(kind, started_ms)?;
             }
@@ -656,6 +699,7 @@ impl Engine {
                     new_cursor.state = out.resume.state;
                     new_cursor.prefix_hash = prefix_fingerprint(file, new_cursor.byte_offset).ok();
                 }
+                let origin_file = Some(origin_file_hash(file));
                 let mut records = Vec::with_capacity(out.events.len());
                 for event in out.events {
                     if event.source != parser.kind() {
@@ -676,13 +720,16 @@ impl Engine {
                         parser_version: version,
                     });
                 }
-                sr.events_upserted += self.store.commit_file(&records, &new_cursor, ctx.pricing)?;
+                sr.events_upserted +=
+                    self.store
+                        .commit_file(&records, &new_cursor, origin_file, ctx.pricing)?;
             }
             Err(e @ ParseError::Format { .. }) => {
                 // Remember the file so it is not retried until it changes.
                 sr.errors
                     .push(issue(IngestIssueKind::Format, e.to_string()));
-                self.store.commit_file(&[], &new_cursor, ctx.pricing)?;
+                self.store
+                    .commit_file(&[], &new_cursor, None, ctx.pricing)?;
             }
             Err(e @ ParseError::Io { .. }) => {
                 sr.errors.push(issue(IngestIssueKind::Io, e.to_string()));
@@ -737,6 +784,13 @@ impl Engine {
         }
         Ok(out)
     }
+}
+
+/// What [`Engine::discover`] found for one source.
+#[derive(Debug, Default)]
+struct Discovered {
+    roots: Vec<PathBuf>,
+    files: Vec<(usize, PathBuf)>,
 }
 
 /// Per-run state shared by every file.

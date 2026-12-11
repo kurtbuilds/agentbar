@@ -91,15 +91,19 @@ impl Store {
     /// never advance the cursor past events that were not saved. New and
     /// changed rows are priced with `pricing` in the same transaction, so
     /// costs are visible as soon as the rows are (no $0 window during a long
-    /// first ingest). Returns the number of event rows inserted or changed.
+    /// first ingest). The events are claimed by this machine and tagged with
+    /// `origin_file` (see [`super::Origin`]). Returns the number of event rows
+    /// inserted or changed.
     pub fn commit_file(
         &self,
         events: &[EventRecord],
         cursor: &FileCursor,
+        origin_file: Option<String>,
         pricing: &Pricing,
     ) -> Result<u64> {
+        let origin = self.local_origin(origin_file);
         let tx = self.conn.unchecked_transaction()?;
-        let changed = upsert_events_in(&tx, events, Some(pricing))?;
+        let changed = upsert_events_in(&tx, events, Some(pricing), &origin)?;
         tx.execute(
             &format!(
                 "INSERT OR REPLACE INTO file_cursor ({COLUMNS})

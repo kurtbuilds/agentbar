@@ -190,19 +190,19 @@ AgentBar/
 - **Monthly** keeps files small (≈1–5 MB) and means closed months stop generating sync traffic.
 - **Per-machine folders** mean each file has exactly one writer, so iCloud never has a conflict to resolve.
 
-**Machine identity.** A random `machine_id` (UUID) is created on first launch and stored in `setting`. A restored or replacement Mac gets a new id; the old machine's folder stays and is imported read-only.
+**Machine identity.** A random `machine_id` (UUID v4) is created when the database is created (schema migration v3) and stored in `setting`. A restored or replacement Mac gets a new id; the old machine's folder stays and is imported read-only.
 
 **Push.** After an ingest that changed rows (debounced to at most every 15 minutes), on quit, and on "Back up now". Only months with changes are rewritten (`archive_dirty_month` table). A machine exports only the rows it ingested from its own logs (`origin_machine = self`), never rows it imported.
 
 **Pull.** At launch, hourly, and when the destination changes on disk: for every machine folder, import snapshot files whose size or modified time differ from `archive_file`. Rows go through the normal store merge (§4 upsert rules), so re-importing is harmless.
 
-**Cross-Mac dedupe.** Dedup keys are global, not per machine: Claude `message.id:requestId`, Codex `session_id:total_tokens`, Antigravity response id. A chat that was moved or synced to another Mac produces the same keys there, so it is stored once. `origin_machine` is the machine that archived the row first (ties broken by smallest `machine_id`), used for a per-Mac breakdown and for deciding who exports it.
+**Cross-Mac dedupe.** Dedup keys are global, not per machine: Claude `message.id:requestId`, Codex `session_id:total_tokens`, Antigravity response id. A chat that was moved or synced to another Mac produces the same keys there, so it is stored once. `origin_machine` is the row's owner, used for a per-Mac breakdown and for deciding who exports it. A row ingested from a local log is claimed by this machine at ingest; an imported row carries the snapshot's machine. When several machines claim the same row, the **smallest `machine_id` wins**. Every Mac applies that rule to the same claims, so they converge on one owner without coordination. (An earlier draft said "the machine that archived it first"; that order cannot be observed reliably across Macs, so only the tie-break rule is kept.) A Mac hands a row off only after importing the new owner's snapshot that contains it, so the row is always in at least one snapshot.
 
 **Restore.** If the local DB is empty and the destination holds an archive, onboarding offers "Restore history (N Macs, since May 2026)" and imports everything before the first scan of local logs. The same applies after the local DB is deleted on an existing Mac.
 
 **iCloud specifics.** With "Optimize Mac Storage", files can be evicted to `.icloud` placeholders. `get` reports `NotLocal`; the app asks the system to download them (`FileManager.startDownloadingUbiquitousItem`) and the next pull retries. Pushes don't depend on download state.
 
-**Rebuild without loss.** Locally ingested events record `origin_file` (a hash of the log path). `rebuild_source` deletes only rows whose origin file still exists, then re-ingests those files. Rows from deleted logs and rows imported from the archive are untouched.
+**Rebuild without loss.** Locally ingested events record `origin_file` (16 hex digits of FNV-1a over the canonical log path). The first log a row was seen in is kept; an imported row gets one when the same call is found in a local log. `rebuild_source` deletes only rows whose origin file is among the source's logs currently on disk, then re-ingests those files. Rows from deleted logs, rows imported from the archive, and rows stored before schema v3 that have not been re-parsed since (`origin_file` NULL) are untouched. A disabled source is not rebuilt.
 
 **Delete stored data** (§9.5) removes the source's rows locally and marks every month dirty so this machine's snapshots drop them on the next push. Other Macs' snapshots keep their own copies; the source is hidden there until the user deletes it on each Mac.
 
@@ -213,7 +213,7 @@ AgentBar/
 Schema additions:
 
 ```sql
-ALTER TABLE usage_event ADD COLUMN origin_machine TEXT;  -- NULL until first push
+ALTER TABLE usage_event ADD COLUMN origin_machine TEXT;  -- owner; existing rows: this machine
 ALTER TABLE usage_event ADD COLUMN origin_file TEXT;     -- hash of the log path; NULL for imported rows
 CREATE TABLE archive_file (key TEXT PRIMARY KEY, machine_id TEXT NOT NULL,
   month TEXT NOT NULL, size INTEGER, modified_ms INTEGER, imported_at INTEGER);

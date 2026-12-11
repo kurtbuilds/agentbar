@@ -13,7 +13,11 @@
 //! pre-aggregated results of [`Queries`].
 //!
 //! The store is the permanent archive: events are only removed by an explicit
-//! [`Store::delete_source_data`].
+//! [`Store::delete_source_data`], or by [`Store::delete_events_from_files`]
+//! when a rebuild re-derives them from logs that are still on disk.
+//!
+//! Every row records its provenance ([`Origin`]): the machine that owns it
+//! (SPEC §4.1) and a hash of the local log it was read from.
 
 mod cursor;
 mod merge;
@@ -96,6 +100,22 @@ pub struct StoredEvent {
     /// Version of the parser that produced the stored values (0 = written
     /// before parser versions were recorded).
     pub parser_version: u32,
+    /// Machine that owns (archives) the row; see [`Origin`].
+    pub origin_machine: Option<String>,
+    /// Hash of the local log the row came from; `None` for imported rows.
+    pub origin_file: Option<String>,
+}
+
+/// Provenance of a batch of events (SPEC §4.1): who owns them and which
+/// local log they were read from. Merged into stored rows by the rules in
+/// the `merge` module (smallest machine id wins; first file is kept).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Origin {
+    /// Claimed owner. `None` leaves the stored owner unchanged.
+    pub machine: Option<String>,
+    /// [`crate::ingest::origin_file_hash`] of the log; `None` for rows that
+    /// did not come from a local log (e.g. archive imports).
+    pub file: Option<String>,
 }
 
 /// Where a database lives; readers open the same target.
@@ -109,6 +129,8 @@ pub(crate) enum Target {
 pub struct Store {
     conn: Connection,
     target: Target,
+    /// `setting.machine_id`, created by migration v3.
+    machine_id: String,
 }
 
 impl std::fmt::Debug for Store {
@@ -143,7 +165,7 @@ fn clamp_tokens(t: &TokenBreakdown) -> TokenBreakdown {
 /// Column list matching [`stored_event_from_row`].
 const EVENT_COLUMNS: &str = "source_id, dedup_key, ts_utc, model, session_id, cwd, \
      project, input, output, reasoning, cache_read, cache_write_5m, cache_write_1h, cost_usd, \
-     price_version, parser_version";
+     price_version, parser_version, origin_machine, origin_file";
 
 fn stored_event_from_row(r: &Row<'_>) -> rusqlite::Result<StoredEvent> {
     let source_id: String = r.get(0)?;
@@ -173,7 +195,29 @@ fn stored_event_from_row(r: &Row<'_>) -> rusqlite::Result<StoredEvent> {
         cost_usd: r.get(13)?,
         price_version: r.get(14)?,
         parser_version: u32::try_from(r.get::<_, i64>(15)?).unwrap_or(0),
+        origin_machine: r.get(16)?,
+        origin_file: r.get(17)?,
     })
+}
+
+/// Switch `conn`'s database to WAL. While another connection is switching
+/// a fresh database at the same moment, SQLite can report `SQLITE_BUSY`
+/// without consulting the busy handler, so that case is retried here until
+/// [`BUSY_TIMEOUT`].
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
+    loop {
+        // journal_mode returns a row, so it can't go through execute_batch.
+        match conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
+            Err(rusqlite::Error::SqliteFailure(e, _))
+                if e.code == rusqlite::ErrorCode::DatabaseBusy
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            other => return other.map(drop).map_err(Into::into),
+        }
+    }
 }
 
 fn configure(conn: &Connection) -> Result<()> {
@@ -195,8 +239,7 @@ impl Store {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
-        // journal_mode returns a row, so it can't go through execute_batch.
-        let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+        enable_wal(&conn)?;
         Self::init(conn, Target::File(path.to_path_buf()))
     }
 
@@ -217,7 +260,14 @@ impl Store {
     fn init(mut conn: Connection, target: Target) -> Result<Store> {
         configure(&conn)?;
         migrations::migrate(&mut conn)?;
-        let store = Store { conn, target };
+        let machine_id = get_kv(&conn, "setting", MACHINE_ID_KEY)?
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| StoreError::Corrupt("missing setting machine_id".into()))?;
+        let store = Store {
+            conn,
+            target,
+            machine_id,
+        };
         store.seed_sources()?;
         Ok(store)
     }
@@ -227,6 +277,21 @@ impl Store {
         match &self.target {
             Target::File(p) => Some(p),
             Target::Memory(_) => None,
+        }
+    }
+
+    /// This database's random machine id (SPEC §4.1 "Machine identity"),
+    /// created once when the database is first created. A database restored
+    /// from scratch gets a new id.
+    pub fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
+
+    /// The [`Origin`] of rows ingested here from the log hashed as `file`.
+    pub fn local_origin(&self, file: Option<String>) -> Origin {
+        Origin {
+            machine: Some(self.machine_id.clone()),
+            file,
         }
     }
 
@@ -331,11 +396,63 @@ impl Store {
     /// Duplicates of a stored `(source, dedup_key)` combine according to the
     /// parser versions (newer replaces, equal merges, older is ignored); see
     /// [`merge_tokens`] and the `merge` module docs for the exact rules.
+    ///
+    /// The rows are claimed by this machine with no origin file (see
+    /// [`Store::upsert_events_from`]).
     pub fn upsert_events(&self, events: &[EventRecord]) -> Result<u64> {
+        self.upsert_events_from(events, &self.local_origin(None))
+    }
+
+    /// [`Store::upsert_events`] with an explicit provenance.
+    pub fn upsert_events_from(&self, events: &[EventRecord], origin: &Origin) -> Result<u64> {
         let tx = self.conn.unchecked_transaction()?;
-        let changed = upsert_events_in(&tx, events, None)?;
+        let changed = upsert_events_in(&tx, events, None, origin)?;
         tx.commit()?;
         Ok(changed)
+    }
+
+    /// Delete the events of `source` whose `origin_file` is one of `files`
+    /// (hashes from [`crate::ingest::origin_file_hash`]), together with all
+    /// of the source's file cursors, in one transaction. Rows from other
+    /// files, and rows with no origin file, are kept. Returns the number of
+    /// events deleted.
+    ///
+    /// Used by [`crate::Engine::rebuild_source`], which holds the ingest lock.
+    pub fn delete_events_from_files(
+        &self,
+        source: SourceKind,
+        files: &std::collections::HashSet<String>,
+    ) -> Result<u64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let rowids: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT rowid, origin_file FROM usage_event
+                 WHERE source_id = ?1 AND origin_file IS NOT NULL",
+            )?;
+            let rows = stmt.query_map([source.id()], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (rowid, file) = row?;
+                if files.contains(&file) {
+                    out.push(rowid);
+                }
+            }
+            out
+        };
+        {
+            let mut delete = tx.prepare("DELETE FROM usage_event WHERE rowid = ?1")?;
+            for rowid in &rowids {
+                delete.execute([rowid])?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM file_cursor WHERE source_id = ?1",
+            [source.id()],
+        )?;
+        tx.commit()?;
+        Ok(rowids.len() as u64)
     }
 
     pub fn get_event(&self, source: SourceKind, dedup_key: &str) -> Result<Option<StoredEvent>> {
@@ -400,24 +517,31 @@ fn get_event_in(
         .optional()?)
 }
 
+/// The `setting` key of [`Store::machine_id`].
+pub const MACHINE_ID_KEY: &str = "machine_id";
+
 /// Upsert `events` on `conn` (inside the caller's transaction). With
 /// `pricing`, every inserted or changed row is priced in the same statement,
 /// so committed rows always carry a cost; without it they are left NULL.
+/// `origin` is merged into every row's provenance (see [`Origin`]).
 pub(crate) fn upsert_events_in(
     conn: &Connection,
     events: &[EventRecord],
     pricing: Option<&Pricing>,
+    origin: &Origin,
 ) -> Result<u64> {
     let mut insert = conn.prepare_cached(
         "INSERT INTO usage_event (source_id, dedup_key, ts_utc, model, session_id, cwd, project,
             input, output, reasoning, cache_read, cache_write_5m, cache_write_1h,
-            cost_usd, price_version, parser_version)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            cost_usd, price_version, parser_version, origin_machine, origin_file)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
+            ?18)",
     )?;
     let mut update = conn.prepare_cached(
         "UPDATE usage_event SET ts_utc = ?3, model = ?4, session_id = ?5, cwd = ?6, project = ?7,
             input = ?8, output = ?9, reasoning = ?10, cache_read = ?11, cache_write_5m = ?12,
-            cache_write_1h = ?13, cost_usd = ?14, price_version = ?15, parser_version = ?16
+            cache_write_1h = ?13, cost_usd = ?14, price_version = ?15, parser_version = ?16,
+            origin_machine = ?17, origin_file = ?18
          WHERE source_id = ?1 AND dedup_key = ?2",
     )?;
     let price = |model: &str, tokens: &TokenBreakdown| match pricing {
@@ -433,7 +557,6 @@ pub(crate) fn upsert_events_in(
         }
         let stored = get_event_in(conn, rec.event.source, &rec.event.dedup_key)?;
         let row = match merge::decide(stored.as_ref(), &rec) {
-            merge::Outcome::Unchanged => continue,
             merge::Outcome::Insert => {
                 let e = &rec.event;
                 let (cost, version) = price(&e.model, &e.tokens);
@@ -455,13 +578,24 @@ pub(crate) fn upsert_events_in(
                     cost,
                     version,
                     i64::from(rec.parser_version),
+                    origin.machine,
+                    origin.file,
                 ])?;
                 changed += 1;
                 continue;
             }
-            merge::Outcome::Update(row) => row,
+            merge::Outcome::Update(row) => *row,
+            merge::Outcome::Unchanged => match &stored {
+                Some(old) => old.clone(),
+                None => continue,
+            },
         };
         let old = stored.expect("update implies a stored row");
+        let mut row = row;
+        merge::merge_origin(&mut row, origin);
+        if row == old {
+            continue;
+        }
         let (cost, version) =
             if row.tokens == old.tokens && row.model == old.model && old.price_version.is_some() {
                 (old.cost_usd, old.price_version)
@@ -486,6 +620,8 @@ pub(crate) fn upsert_events_in(
             cost,
             version,
             i64::from(row.parser_version),
+            row.origin_machine,
+            row.origin_file,
         ])?;
         changed += 1;
     }
