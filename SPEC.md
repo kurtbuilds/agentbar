@@ -168,11 +168,15 @@ The sink is a small blob interface so all four look the same to the core:
 
 ```rust
 trait ArchiveSink: Send + Sync {
-    fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>>;     // key, size, modified, etag
-    fn get(&self, key: &str, dest: &Path) -> Result<GetOutcome>;  // Downloaded | NotLocal (iCloud placeholder)
+    fn describe(&self) -> String;                                 // path or URL, for status
+    fn available(&self) -> bool;                                  // iCloud on, volume mounted…
+    fn list(&self, prefix: &str) -> Result<Vec<ObjectMeta>>;     // key, size, modified, etag, local
+    fn get(&self, key: &str, dest: &Path) -> Result<GetOutcome>;  // Downloaded | NotLocal (iCloud placeholder); missing = NotFound
     fn put_atomic(&self, key: &str, src: &Path) -> Result<()>;    // readers never see a partial file
 }
 ```
+
+`FolderSink` covers iCloud Drive and any folder. Its root is the `AgentBar` folder itself, which it creates on first write. The root's **parent** must exist, otherwise the destination is unavailable (iCloud Drive off, disk not mounted). `list` reports an evicted `.<name>.icloud` placeholder under its real key with `local: false`.
 
 **Layout.** Snapshot files, never a live database (SQLite in a synced folder corrupts):
 
@@ -185,14 +189,17 @@ AgentBar/
     events-2026-12.sqlite             current month: replaced on each push
 ```
 
-- Each snapshot is a small SQLite file holding that machine's `usage_event` rows for the month (tokens, model, timestamp, session, project, dedup key, parser version). No costs (recomputed from prices), no cursors.
-- Written with `VACUUM INTO` a temp name in the same folder, then an atomic rename. Imports copy the file to a temp path before opening it.
+- Each snapshot is a small SQLite file (rollback journal, not WAL) holding that machine's `usage_event` rows for the month (tokens, model, timestamp, session, cwd, project, dedup key, parser version), plus a `snapshot_meta` table (`format`, `machine_id`, `month`, `exported_ms`, `rows`). No costs (recomputed from prices), no cursors, no provenance (every row in a machine's folder is owned by that machine).
+- Exported by `ATTACH`ing a new file in a local scratch directory and `INSERT … SELECT`ing the month's rows into it. `put_atomic` then copies the file to a temp name (`.tmp-…`) in the destination folder, fsyncs it and renames it into place. Imports copy the file to a temp path before opening it.
 - **Monthly** keeps files small (≈1–5 MB) and means closed months stop generating sync traffic.
 - **Per-machine folders** mean each file has exactly one writer, so iCloud never has a conflict to resolve.
 
 **Machine identity.** A random `machine_id` (UUID v4) is created when the database is created (schema migration v3) and stored in `setting`. A restored or replacement Mac gets a new id; the old machine's folder stays and is imported read-only.
 
-**Push.** After an ingest that changed rows (debounced to at most every 15 minutes), on quit, and on "Back up now". Only months with changes are rewritten (`archive_dirty_month` table). A machine exports only the rows it ingested from its own logs (`origin_machine = self`), never rows it imported.
+**Push.** After an ingest that changed rows (debounced to at most every 15 minutes), on quit, and on "Back up now". Only months with changes are rewritten (`archive_dirty_month` table). A machine exports only the rows it owns (`origin_machine = self`), never rows owned by another machine.
+- Months are UTC (`strftime('%Y-%m', ts_utc / 1000, 'unixepoch')`). SQLite triggers on `usage_event` mark a month dirty whenever a row this machine owns (before or after the change) is inserted, deleted, or has an archived column changed. Repricing and `origin_file` changes don't dirty anything. Migration v4 marks every month that has owned rows, so the first push exports all history.
+- A push holds the ingest lock from the first export to the last upload, so no row changes between a month's export and clearing its mark. A month stays dirty if its upload fails. A dirty month that has no owned rows and never had a snapshot gets no file; one that had a snapshot is rewritten (empty if needed).
+- Each push also writes `archive.json` if it is missing (and refuses a newer `format`) and rewrites `machine.json`.
 
 **Pull.** At launch, hourly, and when the destination changes on disk: for every machine folder, import snapshot files whose size or modified time differ from `archive_file`. Rows go through the normal store merge (§4 upsert rules), so re-importing is harmless.
 

@@ -102,6 +102,46 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ALTER TABLE usage_event ADD COLUMN origin_file TEXT;
     UPDATE usage_event SET origin_machine = (SELECT value FROM setting WHERE key = 'machine_id');
     "#,
+    // v4 — archive push (SPEC §4.1 "Push"): `archive_dirty_month` lists the
+    // UTC months ('YYYY-MM') whose snapshot of this machine's rows is stale.
+    // Triggers mark a month whenever a row this machine owns (before or
+    // after the change) is inserted, deleted, or has an archived column
+    // changed. Cost columns and origin_file are not archived, so repricing
+    // does not dirty anything. Existing owned rows are marked once here, so
+    // the first push exports all of them. The month expression must match
+    // `store::archive::MONTH_OF_TS`.
+    r#"
+    CREATE TABLE archive_dirty_month (month TEXT PRIMARY KEY);
+
+    CREATE TRIGGER usage_event_archive_insert AFTER INSERT ON usage_event
+    WHEN NEW.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+    BEGIN
+        INSERT OR IGNORE INTO archive_dirty_month (month)
+        VALUES (strftime('%Y-%m', NEW.ts_utc / 1000, 'unixepoch'));
+    END;
+
+    CREATE TRIGGER usage_event_archive_update AFTER UPDATE OF ts_utc, model, session_id, cwd,
+        project, input, output, reasoning, cache_read, cache_write_5m, cache_write_1h,
+        parser_version, origin_machine ON usage_event
+    WHEN OLD.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+        OR NEW.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+    BEGIN
+        INSERT OR IGNORE INTO archive_dirty_month (month)
+        VALUES (strftime('%Y-%m', OLD.ts_utc / 1000, 'unixepoch')),
+               (strftime('%Y-%m', NEW.ts_utc / 1000, 'unixepoch'));
+    END;
+
+    CREATE TRIGGER usage_event_archive_delete AFTER DELETE ON usage_event
+    WHEN OLD.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+    BEGIN
+        INSERT OR IGNORE INTO archive_dirty_month (month)
+        VALUES (strftime('%Y-%m', OLD.ts_utc / 1000, 'unixepoch'));
+    END;
+
+    INSERT OR IGNORE INTO archive_dirty_month (month)
+    SELECT DISTINCT strftime('%Y-%m', ts_utc / 1000, 'unixepoch') FROM usage_event
+    WHERE origin_machine = (SELECT value FROM setting WHERE key = 'machine_id');
+    "#,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;
