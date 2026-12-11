@@ -1,67 +1,30 @@
 import SwiftUI
 
-/// Which year the heatmap shows.
-enum HeatmapSpan: Hashable, Identifiable {
-    case trailing365
-    case year(Int)
-
-    var id: String {
-        switch self {
-        case .trailing365: "trailing"
-        case .year(let y): String(y)
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .trailing365: "Last 365 Days"
-        case .year(let y): String(y)
-        }
-    }
-
-    func dayRange(today: Date, calendar: Calendar) -> (since: Date, until: Date) {
-        switch self {
-        case .trailing365:
-            return (calendar.date(byAdding: .day, value: -364, to: today)!, today)
-        case .year(let y):
-            let start = calendar.date(from: DateComponents(year: y, month: 1, day: 1))!
-            let end = calendar.date(from: DateComponents(year: y, month: 12, day: 31))!
-            return (start, min(end, today))
-        }
-    }
-}
-
-/// GitHub-style contribution grid: 53 week columns × 7 weekday rows, Monday first.
+/// GitHub-style contribution grid: week columns × 7 weekday rows, Monday first.
+///
+/// Positions come precomputed in `snapshot.heatmap` (`HeatmapLayout`). The cells are drawn by a
+/// `Canvas` that doesn't depend on hover state; the hover highlight and bubble live in a separate
+/// overlay, so moving the pointer only redraws that overlay.
 struct HeatmapView: View {
     @Environment(AppModel.self) private var model
-    let item: SidebarItem
-    let firstEvent: Date?
+    let snapshot: DashboardSnapshot
 
-    @State private var span: HeatmapSpan = .trailing365
-    @State private var cells: [HeatmapCell] = []
-    @State private var hovered: HeatmapCell?
-    @State private var hoverPoint: CGPoint = .zero
     @State private var gridWidth: CGFloat = 800
 
-    private var calendar: Calendar {
-        var c = Calendar(identifier: .gregorian)
-        c.firstWeekday = 2  // Monday
-        c.timeZone = .current
-        c.locale = .current
-        return c
-    }
-
-    private var tint: Color { item.source?.color ?? .accentColor }
+    private var layout: HeatmapLayout { snapshot.heatmap }
 
     private var years: [Int] {
-        let current = calendar.component(.year, from: model.today)
-        let first = firstEvent.map { calendar.component(.year, from: $0) } ?? current
+        let calendar = DashboardModel.calendar
+        let current = calendar.component(.year, from: snapshot.key.today)
+        let first = snapshot.summary.firstEvent.map { calendar.component(.year, from: $0) } ?? current
         return Array((min(first, current)...current).reversed())
     }
 
     var body: some View {
+        @Bindable var model = model
+        let metrics = HeatmapMetrics(width: gridWidth, columns: layout.columns)
         DashboardSection(title: "Activity", subtitle: subtitle) {
-            Picker("Year", selection: $span) {
+            Picker("Year", selection: $model.heatmapSpan) {
                 Text(HeatmapSpan.trailing365.title).tag(HeatmapSpan.trailing365)
                 Divider()
                 ForEach(years, id: \.self) { Text(String($0)).tag(HeatmapSpan.year($0)) }
@@ -70,152 +33,25 @@ struct HeatmapView: View {
             .fixedSize()
         } content: {
             VStack(alignment: .leading, spacing: 8) {
-                grid
+                ZStack(alignment: .topLeading) {
+                    HeatmapCanvas(layout: layout, metrics: metrics, tint: snapshot.tint)
+                    HeatmapHoverLayer(layout: layout, metrics: metrics, width: gridWidth)
+                }
+                .frame(height: metrics.height)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Activity heatmap, \(snapshot.key.heatmapSpan.title)")
+                .accessibilityValue(subtitle)
+                .accessibilityChartDescriptor(HeatmapChartDescriptor(layout: layout, title: snapshot.key.heatmapSpan.title))
                 legend
             }
         }
-        .task(id: Key(item: item, span: span, unit: model.unit, revision: model.revision)) {
-            let r = span.dayRange(today: model.today, calendar: calendar)
-            let query = UsageQuery(range: DayRange(since: r.since, until: r.until), source: item.source)
-            cells = (try? await model.provider.heatmap(query, unit: model.unit)) ?? []
-            hovered = nil
-        }
-    }
-
-    private struct Key: Hashable {
-        var item: SidebarItem
-        var span: HeatmapSpan
-        var unit: DisplayUnit
-        var revision: Int
     }
 
     private var subtitle: String {
-        let active = cells.filter { $0.level > 0 }.count
-        let total = cells.reduce(0) { $0 + $1.amount.value(model.unit) }
-        return "\(Fmt.value(total, model.unit)) across \(active) active days"
+        "\(Fmt.value(layout.total, layout.unit)) across \(layout.activeDays) active days"
     }
-
-    // MARK: Layout
-
-    private struct Layout {
-        var cell: CGFloat
-        var gap: CGFloat
-        var leftGutter: CGFloat = 30
-        var topGutter: CGFloat = 16
-        var step: CGFloat { cell + gap }
-        var height: CGFloat { topGutter + 7 * step }
-    }
-
-    /// Monday of the week containing the first day of the span.
-    private var gridStart: Date {
-        let r = span.dayRange(today: model.today, calendar: calendar)
-        return calendar.dateInterval(of: .weekOfYear, for: r.since)?.start ?? r.since
-    }
-
-    private func position(of day: Date) -> (col: Int, row: Int) {
-        let days = calendar.dateComponents([.day], from: gridStart, to: day).day ?? 0
-        return (days / 7, days % 7)
-    }
-
-    private func color(level: Int) -> Color {
-        switch level {
-        case 0: Color.secondary.opacity(0.13)
-        case 1: tint.opacity(0.32)
-        case 2: tint.opacity(0.52)
-        case 3: tint.opacity(0.76)
-        default: tint
-        }
-    }
-
-    private var grid: some View {
-        GeometryReader { geo in
-            let layout = Self.layout(for: geo.size.width)
-            let cell = layout.cell
-            let byPosition = Dictionary(cells.map { (key(position(of: $0.day)), $0) }, uniquingKeysWith: { a, _ in a })
-
-            Canvas { ctx, _ in
-                // Weekday labels.
-                for (row, name) in [(0, "Mon"), (2, "Wed"), (4, "Fri")] {
-                    let y = layout.topGutter + CGFloat(row) * layout.step + cell / 2
-                    ctx.draw(Text(name).font(.system(size: 9)).foregroundStyle(.secondary),
-                             at: CGPoint(x: 0, y: y), anchor: .leading)
-                }
-                // Month labels where a month starts within a column.
-                var lastMonth = -1
-                for col in 0..<53 {
-                    guard let day = calendar.date(byAdding: .day, value: col * 7, to: gridStart) else { continue }
-                    let month = calendar.component(.month, from: day)
-                    if month != lastMonth {
-                        if col < 51, lastMonth != -1 || calendar.component(.day, from: day) <= 7 {
-                            let x = layout.leftGutter + CGFloat(col) * layout.step
-                            ctx.draw(Text(day.formatted(.dateTime.month(.abbreviated))).font(.system(size: 9)).foregroundStyle(.secondary),
-                                     at: CGPoint(x: x, y: 0), anchor: .topLeading)
-                        }
-                        lastMonth = month
-                    }
-                }
-                // Cells.
-                for col in 0..<53 {
-                    for row in 0..<7 {
-                        guard let c = byPosition[key((col, row))] else { continue }
-                        let rect = CGRect(
-                            x: layout.leftGutter + CGFloat(col) * layout.step,
-                            y: layout.topGutter + CGFloat(row) * layout.step,
-                            width: cell, height: cell)
-                        ctx.fill(Path(roundedRect: rect, cornerRadius: cell * 0.22), with: .color(color(level: c.level)))
-                        if hovered?.day == c.day {
-                            ctx.stroke(Path(roundedRect: rect.insetBy(dx: -1, dy: -1), cornerRadius: cell * 0.3),
-                                       with: .color(.primary.opacity(0.8)), lineWidth: 1.5)
-                        }
-                    }
-                }
-            }
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let p):
-                    let col = Int((p.x - layout.leftGutter) / layout.step)
-                    let row = Int((p.y - layout.topGutter) / layout.step)
-                    if p.x >= layout.leftGutter, p.y >= layout.topGutter, (0..<53).contains(col), (0..<7).contains(row),
-                       let c = byPosition[key((col, row))]
-                    {
-                        hovered = c
-                        hoverPoint = CGPoint(
-                            x: layout.leftGutter + CGFloat(col) * layout.step + cell / 2,
-                            y: layout.topGutter + CGFloat(row) * layout.step)
-                    } else {
-                        hovered = nil
-                    }
-                case .ended:
-                    hovered = nil
-                }
-            }
-            .overlay(alignment: .topLeading) {
-                if let hovered {
-                    let point = hoverPoint
-                    let width = geo.size.width
-                    HeatmapPopover(cell: hovered, unit: model.unit)
-                        .fixedSize()
-                        .alignmentGuide(.leading) { d in
-                            // Center over the cell, clamped to the grid.
-                            let x = point.x - d.width / 2
-                            return -min(max(0, x), width - d.width)
-                        }
-                        .alignmentGuide(.top) { d in -(point.y - d.height - 6) }
-                        .allowsHitTesting(false)
-                }
-            }
-            .frame(height: layout.height)
-        }
-        .frame(height: Self.layout(for: gridWidth).height)
-        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { gridWidth = $0 }
-    }
-
-    private static func layout(for width: CGFloat) -> Layout {
-        let gap: CGFloat = 3
-        return Layout(cell: max(6, min(16, (width - 30) / 53 - gap)), gap: gap)
-    }
-
-    private func key(_ p: (col: Int, row: Int)) -> Int { p.col * 7 + p.row }
 
     private var legend: some View {
         HStack(spacing: 4) {
@@ -223,18 +59,127 @@ struct HeatmapView: View {
             Text("Less").font(.caption2).foregroundStyle(.secondary)
             ForEach(0..<5) { level in
                 RoundedRectangle(cornerRadius: 2.5)
-                    .fill(color(level: level))
+                    .fill(HeatmapCanvas.color(level: level, tint: snapshot.tint))
                     .frame(width: 11, height: 11)
             }
             Text("More").font(.caption2).foregroundStyle(.secondary)
         }
+        .accessibilityHidden(true)
+    }
+}
+
+/// Size-dependent geometry: cell size from the available width and the column count.
+struct HeatmapMetrics: Equatable {
+    var cell: CGFloat
+    var gap: CGFloat = 3
+    var leftGutter: CGFloat = 30
+    var topGutter: CGFloat = 16
+
+    init(width: CGFloat, columns: Int) {
+        let usable = width.isFinite ? width - leftGutter : 0
+        cell = max(6, min(16, usable / CGFloat(max(columns, 1)) - gap))
+    }
+
+    var step: CGFloat { cell + gap }
+    var height: CGFloat { topGutter + 7 * step }
+
+    func rect(col: Int, row: Int) -> CGRect {
+        CGRect(x: leftGutter + CGFloat(col) * step, y: topGutter + CGFloat(row) * step, width: cell, height: cell)
+    }
+
+    /// The grid position under `point`, if any.
+    func position(at point: CGPoint) -> (col: Int, row: Int)? {
+        let x = (point.x - leftGutter) / step, y = (point.y - topGutter) / step
+        guard x.isFinite, y.isFinite, x >= 0, y >= 0, x < 1_000, y < 7 else { return nil }
+        return (Int(x), Int(y))
+    }
+}
+
+/// Labels and cells. Re-renders only when the layout, size or tint change.
+private struct HeatmapCanvas: View, Equatable {
+    let layout: HeatmapLayout
+    let metrics: HeatmapMetrics
+    let tint: Color
+
+    static func color(level: Int, tint: Color) -> Color {
+        switch level {
+        case ...0: Color.secondary.opacity(0.13)
+        case 1: tint.opacity(0.32)
+        case 2: tint.opacity(0.52)
+        case 3: tint.opacity(0.76)
+        default: tint
+        }
+    }
+
+    var body: some View {
+        Canvas { ctx, _ in
+            let m = metrics
+            for (row, name) in [(0, "Mon"), (2, "Wed"), (4, "Fri")] {
+                let y = m.topGutter + CGFloat(row) * m.step + m.cell / 2
+                ctx.draw(Text(name).font(.system(size: 9)).foregroundStyle(.secondary),
+                         at: CGPoint(x: 0, y: y), anchor: .leading)
+            }
+            for label in layout.monthLabels {
+                let x = m.leftGutter + CGFloat(label.col) * m.step
+                ctx.draw(Text(label.text).font(.system(size: 9)).foregroundStyle(.secondary),
+                         at: CGPoint(x: x, y: 0), anchor: .topLeading)
+            }
+            for c in layout.cells {
+                let rect = m.rect(col: c.col, row: c.row)
+                ctx.fill(Path(roundedRect: rect, cornerRadius: m.cell * 0.22),
+                         with: .color(Self.color(level: c.data.level, tint: tint)))
+            }
+        }
+        .frame(height: metrics.height)
+    }
+}
+
+/// Hover tracking, the highlight ring and the date/value bubble.
+private struct HeatmapHoverLayer: View {
+    let layout: HeatmapLayout
+    let metrics: HeatmapMetrics
+    let width: CGFloat
+
+    @State private var hovered: HeatmapLayout.Cell?
+
+    var body: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .onContinuousHover { phase in
+                switch phase {
+                case .active(let p):
+                    let next = metrics.position(at: p).flatMap { layout.cell(col: $0.col, row: $0.row) }
+                    if next != hovered { hovered = next }
+                case .ended:
+                    hovered = nil
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let hovered {
+                    let rect = metrics.rect(col: hovered.col, row: hovered.row)
+                    RoundedRectangle(cornerRadius: metrics.cell * 0.3)
+                        .stroke(.primary.opacity(0.8), lineWidth: 1.5)
+                        .frame(width: rect.width + 2, height: rect.height + 2)
+                        .offset(x: rect.minX - 1, y: rect.minY - 1)
+                        .allowsHitTesting(false)
+                    HeatmapPopover(cell: hovered.data)
+                        .fixedSize()
+                        .alignmentGuide(.leading) { d in
+                            // Center over the cell, clamped to the grid.
+                            let x = rect.midX - d.width / 2
+                            return -min(max(0, x), max(0, width - d.width))
+                        }
+                        .alignmentGuide(.top) { d in -(rect.minY - d.height - 6) }
+                        .allowsHitTesting(false)
+                }
+            }
+            .onChange(of: layout) { hovered = nil }
     }
 }
 
 /// The hover bubble: date, $ and tokens.
 private struct HeatmapPopover: View {
     let cell: HeatmapCell
-    let unit: DisplayUnit
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -259,4 +204,38 @@ private struct HeatmapPopover: View {
         .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(.separator))
         .shadow(color: .black.opacity(0.15), radius: 4, y: 2)
     }
+}
+
+/// VoiceOver / Audio Graphs: one data point per day, with the date and value.
+private struct HeatmapChartDescriptor: AXChartDescriptorRepresentable {
+    let layout: HeatmapLayout
+    let title: String
+
+    func makeChartDescriptor() -> AXChartDescriptor {
+        let unit = layout.unit
+        let days = layout.cells.map(\.data)
+        let style = Date.FormatStyle.dateTime.weekday(.abbreviated).month(.abbreviated).day().year()
+        let labels = days.map { $0.day.formatted(style) }
+        let maxValue = days.map { $0.amount.value(unit) }.max() ?? 0
+        let xAxis = AXCategoricalDataAxisDescriptor(title: "Day", categoryOrder: labels)
+        let yAxis = AXNumericDataAxisDescriptor(
+            title: unit == .cost ? "Cost" : "Tokens",
+            range: 0...max(maxValue, 1),
+            gridlinePositions: []
+        ) { Fmt.value($0, unit) }
+        let series = AXDataSeriesDescriptor(
+            name: "Daily usage", isContinuous: false,
+            dataPoints: zip(labels, days).map { label, cell in
+                AXDataPoint(x: label, y: cell.amount.value(unit))
+            })
+        return AXChartDescriptor(
+            title: "Activity, \(title)",
+            summary: "\(Fmt.value(layout.total, unit)) across \(layout.activeDays) active days",
+            xAxis: xAxis, yAxis: yAxis, additionalAxes: [], series: [series])
+    }
+}
+
+#Preview("Heatmap") {
+    SnapshotPreview { HeatmapView(snapshot: $0) }
+        .frame(width: 900)
 }

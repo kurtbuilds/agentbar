@@ -4,7 +4,6 @@ import SwiftUI
 struct MainView: View {
     @Environment(AppModel.self) private var model
     @State private var columnVisibility = NavigationSplitViewVisibility.all
-    @State private var since: Date?
 
     var body: some View {
         @Bindable var model = model
@@ -12,7 +11,7 @@ struct MainView: View {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
         } detail: {
-            DetailView(item: model.selection)
+            DetailView()
         }
         .navigationTitle(model.title(for: model.selection))
         .navigationSubtitle(subtitle)
@@ -30,14 +29,12 @@ struct MainView: View {
             MainToolbar()
         }
         .sheet(isPresented: $model.showOnboarding) { OnboardingView() }
-        .task(id: TaskKey(selection: model.selection, revision: model.revision)) {
-            since = try? await model.provider.summary(UsageQuery(source: model.selection.source)).firstEvent
-        }
     }
 
-    private struct TaskKey: Hashable {
-        var selection: SidebarItem
-        var revision: Int
+    /// First event of the selection, from the dashboard snapshot (only if it's for this selection).
+    private var since: Date? {
+        guard let s = model.dashboard.snapshot, s.key.selection == model.selection else { return nil }
+        return s.summary.firstEvent
     }
 
     /// e.g. "Since May 2026" or "3 sources · since Oct 2025".
@@ -93,4 +90,22 @@ struct MainToolbar: ToolbarContent {
             .help("Scan logs for new usage")
         }
     }
+}
+
+#Preview("Main window") {
+    MainView()
+        .environment(AppModel.preview())
+        .frame(width: 1040, height: 760)
+}
+
+#Preview("Main window – Codex") {
+    MainView()
+        .environment(AppModel.preview(selection: .source(.codex)))
+        .frame(width: 1040, height: 760)
+}
+
+#Preview("Main window – empty") {
+    MainView()
+        .environment(AppModel.preview(.empty))
+        .frame(width: 1040, height: 760)
 }

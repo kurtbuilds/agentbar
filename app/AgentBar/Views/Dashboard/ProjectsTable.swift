@@ -8,18 +8,17 @@ extension ProjectUsage {
 
 /// Sortable per-project table with an inline share bar. Uses the global range.
 struct ProjectsTable: View {
-    @Environment(AppModel.self) private var model
-    let item: SidebarItem
+    let snapshot: DashboardSnapshot
 
-    @State private var rows: [ProjectUsage] = []
+    /// Table sort is view state; the rows themselves come from the snapshot.
     @State private var sortOrder = [KeyPathComparator(\ProjectUsage.costUSD, order: .reverse)]
 
-    private var tint: Color { item.source?.color ?? .accentColor }
-
-    private var total: Double { rows.reduce(0) { $0 + $1.amount.value(model.unit) } }
+    private var unit: DisplayUnit { snapshot.unit }
+    private var tint: Color { snapshot.tint }
 
     var body: some View {
-        DashboardSection(title: "Projects", subtitle: "\(rows.count) projects · \(model.range.title.lowercased())") {
+        let rows = snapshot.projects.sorted(using: sortOrder)
+        DashboardSection(title: "Projects", subtitle: "\(rows.count) projects · \(snapshot.key.range.title.lowercased())") {
             EmptyView()
         } content: {
             if rows.isEmpty {
@@ -27,14 +26,10 @@ struct ProjectsTable: View {
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, minHeight: 60)
             } else {
-                table
+                table(rows, total: rows.reduce(0) { $0 + $1.amount.value(unit) })
             }
         }
-        .task(id: Key(item: item, range: model.range, revision: model.revision)) {
-            let query = UsageQuery(range: model.range.dayRange(today: model.today), source: item.source)
-            rows = ((try? await model.provider.projects(query)) ?? []).sorted(using: sortOrder)
-        }
-        .onChange(of: model.unit) { _, unit in
+        .onChange(of: snapshot.unit, initial: true) { _, unit in
             // Keep the primary sort following the unit when sorting by value.
             if sortOrder.first?.keyPath == \ProjectUsage.costUSD || sortOrder.first?.keyPath == \ProjectUsage.metricTokens {
                 sortOrder = [unit == .cost
@@ -44,13 +39,7 @@ struct ProjectsTable: View {
         }
     }
 
-    private struct Key: Hashable {
-        var item: SidebarItem
-        var range: UsageRange
-        var revision: Int
-    }
-
-    private var table: some View {
+    private func table(_ rows: [ProjectUsage], total: Double) -> some View {
         Table(rows, sortOrder: $sortOrder) {
             TableColumn("Project", value: \.name) { row in
                 Text(row.name)
@@ -60,7 +49,7 @@ struct ProjectsTable: View {
             .width(min: 120, ideal: 180)
 
             TableColumn("Share") { row in
-                ShareBar(fraction: total > 0 ? row.amount.value(model.unit) / total : 0, tint: tint)
+                ShareBar(fraction: total > 0 ? row.amount.value(unit) / total : 0, tint: tint)
             }
             .width(min: 80, ideal: 140)
 
@@ -92,11 +81,15 @@ struct ProjectsTable: View {
             }
             .width(min: 90, ideal: 110)
         }
-        .onChange(of: sortOrder) { _, order in rows.sort(using: order) }
         .scrollDisabled(true)
         .frame(height: CGFloat(rows.count) * 24 + 32)
         .clipShape(.rect(cornerRadius: 6))
     }
+}
+
+#Preview("Projects") {
+    SnapshotPreview { ProjectsTable(snapshot: $0) }
+        .frame(width: 800)
 }
 
 private struct ShareBar: View {
