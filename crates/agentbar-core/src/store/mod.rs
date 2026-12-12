@@ -19,7 +19,6 @@
 //! Every row records its provenance ([`Origin`]): the machine that owns it
 //! and a hash of the local log it was read from.
 
-mod archive;
 mod cursor;
 mod merge;
 mod migrations;
@@ -27,6 +26,7 @@ mod prices;
 mod queries;
 mod reader;
 mod reprice;
+mod sync;
 
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::pricing::Pricing;
@@ -35,9 +35,6 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-pub use archive::{
-    ArchiveFile, SNAPSHOT_FORMAT, Snapshot, SnapshotImport, read_snapshot, snapshot_rows,
-};
 pub use cursor::FileCursor;
 pub use merge::merge_tokens;
 pub use migrations::SCHEMA_VERSION;
@@ -386,6 +383,10 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let n = tx.execute("DELETE FROM usage_event WHERE source_id = ?1", [kind.id()])?;
         tx.execute("DELETE FROM file_cursor WHERE source_id = ?1", [kind.id()])?;
+        tx.execute(
+            "DELETE FROM remote_rollup WHERE source_id = ?1",
+            [kind.id()],
+        )?;
         tx.commit()?;
         Ok(n as u64)
     }
@@ -641,7 +642,7 @@ pub(crate) fn get_kv(conn: &Connection, table: &str, key: &str) -> Result<Option
         .optional()?)
 }
 
-fn set_kv(conn: &Connection, table: &str, key: &str, value: &str) -> Result<()> {
+pub(crate) fn set_kv(conn: &Connection, table: &str, key: &str, value: &str) -> Result<()> {
     conn.execute(
         &format!(
             "INSERT INTO {table} (key, value) VALUES (?1, ?2)

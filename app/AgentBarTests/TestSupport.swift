@@ -24,12 +24,11 @@ actor ScriptedProvider: UsageProvider {
     private var failSettingsWrites = false
     private var poisonGauge = false
 
-    init(scenario: MockScenario = .normal, clock: TestClock? = nil, iCloud: ICloudDriveCheck = .fixed(true)) {
+    init(scenario: MockScenario = .normal, clock: TestClock? = nil) {
         if let clock {
-            base = MockUsageProvider(
-                scenario: scenario, now: { clock.now }, latency: .zero, ingestLatency: .zero, iCloud: iCloud)
+            base = MockUsageProvider(scenario: scenario, now: { clock.now }, latency: .zero, ingestLatency: .zero)
         } else {
-            base = MockUsageProvider(scenario: scenario, latency: .zero, ingestLatency: .zero, iCloud: iCloud)
+            base = MockUsageProvider(scenario: scenario, latency: .zero, ingestLatency: .zero)
         }
     }
 
@@ -100,14 +99,14 @@ actor ScriptedProvider: UsageProvider {
 
     func refresh() async throws -> RefreshReport {
         refreshCount += 1
-        archiveCalls.append("refresh")
+        calls.append("refresh")
         if refreshDelay > .zero { try await Task.sleep(for: refreshDelay) }
         return try await base.refresh()
     }
 
     func settings() async throws -> AppSettings { try await base.settings() }
     func applyModelsDev(_ json: Data) async throws -> Bool {
-        archiveCalls.append("prices")
+        calls.append("prices")
         return try await base.applyModelsDev(json)
     }
 
@@ -121,35 +120,20 @@ actor ScriptedProvider: UsageProvider {
         try await base.updateSettings(settings)
     }
 
-    // Archive: forwarded, with a call log for ordering tests.
-    private(set) var archiveCalls: [String] = []
+    /// Ingests and price refreshes, in order.
+    private(set) var calls: [String] = []
 
-    func archiveStatus() async throws -> ArchiveStatus { try await base.archiveStatus() }
-    func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe {
-        try await base.probeArchiveDestination(destination)
-    }
-    func setArchiveDestination(
-        _ destination: ArchiveDestination, progress: @escaping @Sendable (Int) -> Void
-    ) async throws -> ArchiveMoveReport {
-        archiveCalls.append("set:\(destination.key)")
-        return try await base.setArchiveDestination(destination, progress: progress)
-    }
-    func backUpNow() async throws -> ArchivePushReport {
-        archiveCalls.append("push")
-        return try await base.backUpNow()
-    }
-    func pullArchive() async throws -> ArchivePullReport {
-        archiveCalls.append("pull")
-        return try await base.pullArchive()
-    }
+    func syncStatus() async throws -> SyncStatus { try await base.syncStatus() }
 }
 
 @MainActor
-func makeModel(_ provider: any UsageProvider, iCloud: ICloudDriveCheck = .fixed(true), defaults: UserDefaults? = nil) -> AppModel {
+func makeModel(
+    _ provider: any UsageProvider, cloud: (any CloudSyncing)? = nil, defaults: UserDefaults? = nil
+) -> AppModel {
     let defaults = defaults ?? UserDefaults(suiteName: "AgentBarTests-\(UUID().uuidString)")!
     return AppModel(
         provider: provider, defaults: defaults, loginItem: LoginItemController(registersOnFirstLaunch: false),
-        iCloud: iCloud)
+        cloud: cloud)
 }
 
 func logicalToday() -> Date {

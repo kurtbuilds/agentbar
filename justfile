@@ -19,7 +19,7 @@ gen: core
 build config="Debug": gen
     xcodebuild -project {{app_dir}}/AgentBar.xcodeproj -scheme AgentBar \
         -configuration {{config}} -destination 'platform=macOS' \
-        -derivedDataPath {{derived}} -quiet build
+        -derivedDataPath {{derived}} -allowProvisioningUpdates -quiet build
 
 # Build and launch the app (Debug). Extra args go to the app, e.g. `just run -AgentBarMock firstrun`.
 run *args: (build "Debug")
@@ -34,10 +34,6 @@ install: (build "Release")
     cargo install --quiet --locked --path crates/agentbar-cli
     open /Applications/AgentBar.app
     @echo "Installed /Applications/AgentBar.app and $(command -v agentbar)"
-
-# End-to-end check that quitting pushes the archive (real Debug app, synthetic fixtures, scratch dirs only).
-e2e-quit: (build "Debug")
-    scripts/e2e-quit-push.sh
 
 # Run the Rust and app test suites.
 test: gen

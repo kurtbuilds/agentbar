@@ -30,7 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// FSEvents + 5-minute ingest triggers; only with the real core.
     private var scheduler: IngestScheduler?
     private var priceTimer: Timer?
-    private var archiveTimer: Timer?
+    private var syncTimer: Timer?
     private let rustProvider: RustUsageProvider?
     let updater = AppUpdater()
 
@@ -45,17 +45,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         rustProvider = rust
         if let rust {
-            model = AppModel(provider: rust, iCloud: ICloudDriveCheck.fromEnvironment(fallback: .system))
+            let link = ModelLink()
+            let cloud = Self.makeCloudSync(rust, link: link)
+            model = AppModel(provider: rust, cloud: cloud)
+            link.model = model
         } else {
             // Mock data, or nothing at all if the database couldn't be opened.
             let scenario = mockRequested ? MockScenario.fromEnvironment() : .empty
-            let iCloud = ICloudDriveCheck.fromEnvironment(fallback: scenario.iCloudCheck)
             model = AppModel(
-                provider: MockUsageProvider(scenario: scenario, iCloud: iCloud), iCloud: iCloud,
+                provider: MockUsageProvider(scenario: scenario),
+                cloud: mockRequested ? MockCloudSync(account: scenario.iCloudAccount) : nil,
                 quota: mockRequested ? .mock() : nil)
         }
         super.init()
         if let openError { model.reportError("Couldn't open the AgentBar database: \(openError)") }
+    }
+
+    /// Lets `CloudSync` reach the model, which is created after it.
+    @MainActor private final class ModelLink: Sendable {
+        weak var model: AppModel?
+    }
+
+    /// iCloud sync over the real core, if this build can use iCloud: it needs the iCloud
+    /// entitlement (ad-hoc and test builds have none), and a development run with a relocated
+    /// data folder stays away from the real iCloud unless `-AgentBarCloudKit YES` asks for it.
+    private static func makeCloudSync(_ rust: RustUsageProvider, link: ModelLink) -> CloudSync? {
+        let paths = AppPaths.current
+        guard CloudSync.isEntitled,
+              !paths.isRelocated || UserDefaults.standard.bool(forKey: "AgentBarCloudKit")
+        else { return nil }
+        return CloudSync(
+            store: rust, accountURL: paths.dataDirectory.appending(path: "icloud-account"),
+            onRemoteChange: { await link.model?.cloudDidChange(data: true) },
+            onStatusChange: { await link.model?.cloudDidChange(data: false) })
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -68,6 +90,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default: break
         }
         setUpStatusItem()
+        // CloudKit delivers other Macs' changes as push notifications.
+        if CloudSync.isEntitled { NSApp.registerForRemoteNotifications() }
         observeGauge()
         model.openSettings = { [weak self] in self?.showSettings(nil) }
         model.loginItem.registerOnFirstLaunch()
@@ -120,26 +144,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if model.showOnboarding {
                 showMainWindow(nil)
             } else {
-                // Other Macs' new history first (on a fresh store this is part of the restore),
-                // then this Mac's logs.
-                await model.syncArchive()
+                // `start` began syncing (other Macs' changes download on their own); now this
+                // Mac's logs.
                 await model.refresh()
             }
             scheduler?.start()
-            startArchiveSync()
+            startSyncTimer()
             if rustProvider != nil { await startPriceRefresh() }
         }
     }
 
-    /// How long quitting waits for the push of unsent history.
-    static let quitBackUpLimit: TimeInterval = 10
+    /// How long quitting waits for the upload of unsent usage.
+    static let quitUploadLimit: TimeInterval = 10
 
-    /// Pushes this Mac's unsent history before quitting (for at most `quitBackUpLimit`).
+    /// Uploads this Mac's unsent usage before quitting (for at most `quitUploadLimit`). Whatever
+    /// doesn't make it stays marked in the database and goes up at the next launch.
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model.backUpPending else { return .terminateNow }
-        Task { await model.backUpBeforeQuit(); replyToTerminate() }
+        guard model.hasUnsentChanges else { return .terminateNow }
+        Task { await model.sendBeforeQuit(timeout: .seconds(Self.quitUploadLimit)); replyToTerminate() }
         Task {
-            try? await Task.sleep(for: .seconds(Self.quitBackUpLimit))
+            try? await Task.sleep(for: .seconds(Self.quitUploadLimit + 1))
             replyToTerminate()
         }
         return .terminateLater
@@ -157,11 +181,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var receivedSIGTERM = false
 
     /// `SIGTERM` (`kill <pid>`, `pkill`) quits like the Quit menu item, so the unsent history
-    /// is pushed first, instead of killing the process on the spot. It also gives scripts a
-    /// way to quit one specific instance by PID (`scripts/e2e-quit-push.sh`).
+    /// is uploaded first, instead of killing the process on the spot. It also gives scripts a
+    /// way to quit one specific instance by PID.
     ///
     /// A process sent `SIGTERM` is expected to exit soon: a second `SIGTERM`, or the first one
-    /// not having quit the app a few seconds past the push limit, ends it the default way.
+    /// not having quit the app a few seconds past the upload limit, ends it the default way.
     private func handleTerminationSignal() {
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -175,7 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func terminationSignalReceived() {
         guard !receivedSIGTERM else { return Self.dieFromSIGTERM() }
         receivedSIGTERM = true
-        DispatchQueue.global().asyncAfter(deadline: .now() + Self.quitBackUpLimit + 5) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + Self.quitUploadLimit + 5) {
             Self.dieFromSIGTERM()
         }
         quit(nil)
@@ -187,10 +211,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         kill(getpid(), SIGTERM)
     }
 
-    /// Pulls other Macs' history hourly (launch pulls once before the first ingest).
-    private func startArchiveSync() {
-        archiveTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
-            Task { @MainActor in await self?.model.syncArchive() }
+    /// Syncs hourly, as a fallback for missed iCloud push notifications.
+    private func startSyncTimer() {
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 3600, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.model.syncNow() }
         }
     }
 
@@ -230,8 +254,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.loginItem.refresh()
     }
 
+    /// CloudKit's silent push: another Mac changed the zone.
+    func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {
+        Task { await model.syncNow() }
+    }
+
     @objc private func systemDidWake(_ note: Notification) {
-        Task { await model.refresh() }
+        Task {
+            await model.refresh()
+            await model.syncNow()
+        }
         if model.quota.isActive { Task { await model.quota.check() } }
     }
 
@@ -327,7 +359,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// - `terminate(_:)` runs from a run-loop callout, never from inside a main-queue block
     ///   (a `Task` on the main actor, a dispatch source): while `applicationShouldTerminate`
     ///   waits (`.terminateLater`), AppKit spins a nested run loop, and a nested run loop
-    ///   doesn't drain the main queue it was started from. The quit-time push and its time
+    ///   doesn't drain the main queue it was started from. The quit-time upload and its time
     ///   limit, both main-actor tasks, would never run and the app would never quit.
     @objc func quit(_ sender: Any?) {
         for window in NSApp.windows {

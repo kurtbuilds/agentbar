@@ -157,6 +157,109 @@ pub(super) const MIGRATIONS: &[&str] = &[
         error TEXT
     );
     "#,
+    // v6 — iCloud sync with hourly rollups replaces the snapshot
+    // archive of v4/v5, whose triggers and tables are dropped.
+    // - rollup_dirty: (UTC hour, source, model, project) groups of rows this
+    //   machine owns that changed since their rollup record was last sent.
+    //   `seq` grows on every change, so a send only clears the mark if
+    //   nothing changed while it was in flight. project '' = no project.
+    //   Every column a rollup carries (tokens, cost, the grouping columns,
+    //   ownership) dirties the old and the new group. Every owned group is
+    //   marked once here, so the first sync uploads all history.
+    // - rollup_key: the record name of each group this machine has sent or
+    //   is sending (names hash the group, so they can't be derived in SQL).
+    // - remote_rollup: other machines' rollups, merged into every query.
+    //   `ts_utc` is the hour start.
+    // - remote_machine: other machines' names, for Settings.
+    r#"
+    DROP TRIGGER IF EXISTS usage_event_archive_insert;
+    DROP TRIGGER IF EXISTS usage_event_archive_update;
+    DROP TRIGGER IF EXISTS usage_event_archive_delete;
+    DROP TABLE IF EXISTS archive_dirty_month;
+    DROP TABLE IF EXISTS archive_file;
+    DELETE FROM setting WHERE key LIKE 'archive.%';
+
+    CREATE TABLE rollup_dirty (
+        hour_ms INTEGER NOT NULL,
+        source_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        project TEXT NOT NULL,
+        seq INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (hour_ms, source_id, model, project)
+    ) WITHOUT ROWID;
+
+    CREATE TABLE rollup_key (
+        name TEXT PRIMARY KEY,
+        hour_ms INTEGER NOT NULL,
+        source_id TEXT NOT NULL,
+        model TEXT NOT NULL,
+        project TEXT NOT NULL,
+        UNIQUE (hour_ms, source_id, model, project)
+    );
+
+    CREATE TABLE remote_rollup (
+        name TEXT PRIMARY KEY,
+        machine_id TEXT NOT NULL,
+        source_id TEXT NOT NULL,
+        ts_utc INTEGER NOT NULL,
+        model TEXT NOT NULL,
+        project TEXT,
+        input INTEGER NOT NULL,
+        output INTEGER NOT NULL,
+        reasoning INTEGER NOT NULL,
+        cache_read INTEGER NOT NULL,
+        cache_write_5m INTEGER NOT NULL,
+        cache_write_1h INTEGER NOT NULL,
+        cost_usd REAL NOT NULL,
+        unpriced_tokens INTEGER NOT NULL,
+        events INTEGER NOT NULL
+    );
+    CREATE INDEX remote_rollup_source_ts ON remote_rollup(source_id, ts_utc);
+    CREATE INDEX remote_rollup_machine ON remote_rollup(machine_id);
+
+    CREATE TABLE remote_machine (
+        machine_id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        hardware_model TEXT NOT NULL,
+        app_version TEXT NOT NULL,
+        updated_ms INTEGER NOT NULL
+    );
+
+    CREATE TRIGGER usage_event_rollup_insert AFTER INSERT ON usage_event
+    WHEN NEW.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+    BEGIN
+        INSERT INTO rollup_dirty (hour_ms, source_id, model, project)
+        VALUES ((NEW.ts_utc / 3600000) * 3600000, NEW.source_id, NEW.model, ifnull(NEW.project, ''))
+        ON CONFLICT DO UPDATE SET seq = seq + 1;
+    END;
+
+    CREATE TRIGGER usage_event_rollup_update AFTER UPDATE OF source_id, ts_utc, model, project,
+        input, output, reasoning, cache_read, cache_write_5m, cache_write_1h, cost_usd,
+        origin_machine ON usage_event
+    WHEN OLD.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+        OR NEW.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+    BEGIN
+        INSERT INTO rollup_dirty (hour_ms, source_id, model, project)
+        VALUES ((OLD.ts_utc / 3600000) * 3600000, OLD.source_id, OLD.model, ifnull(OLD.project, ''))
+        ON CONFLICT DO UPDATE SET seq = seq + 1;
+        INSERT INTO rollup_dirty (hour_ms, source_id, model, project)
+        VALUES ((NEW.ts_utc / 3600000) * 3600000, NEW.source_id, NEW.model, ifnull(NEW.project, ''))
+        ON CONFLICT DO UPDATE SET seq = seq + 1;
+    END;
+
+    CREATE TRIGGER usage_event_rollup_delete AFTER DELETE ON usage_event
+    WHEN OLD.origin_machine = (SELECT value FROM setting WHERE key = 'machine_id')
+    BEGIN
+        INSERT INTO rollup_dirty (hour_ms, source_id, model, project)
+        VALUES ((OLD.ts_utc / 3600000) * 3600000, OLD.source_id, OLD.model, ifnull(OLD.project, ''))
+        ON CONFLICT DO UPDATE SET seq = seq + 1;
+    END;
+
+    INSERT OR IGNORE INTO rollup_dirty (hour_ms, source_id, model, project)
+    SELECT DISTINCT (ts_utc / 3600000) * 3600000, source_id, model, ifnull(project, '')
+    FROM usage_event
+    WHERE origin_machine = (SELECT value FROM setting WHERE key = 'machine_id');
+    "#,
 ];
 
 pub const SCHEMA_VERSION: u32 = MIGRATIONS.len() as u32;

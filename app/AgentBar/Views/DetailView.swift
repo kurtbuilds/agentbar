@@ -39,7 +39,7 @@ private struct DashboardContent: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                ArchiveNotices()
+                SyncNotices()
                 SummaryCards(snapshot: snapshot)
                 WeekdayChart(snapshot: snapshot)
                 WeeklyChart(snapshot: snapshot)

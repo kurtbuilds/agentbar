@@ -255,7 +255,7 @@ fn prefix_fingerprint(path: &Path, offset: u64) -> std::io::Result<i64> {
 
 /// 64-bit FNV-1a: stable across processes, platforms and Rust versions
 /// (unlike `std::hash`), which matters for values persisted in the DB.
-fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
+pub(crate) fn fnv1a(bytes: impl IntoIterator<Item = u8>) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         hash ^= u64::from(b);

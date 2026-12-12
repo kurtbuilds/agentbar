@@ -8,7 +8,6 @@
 //! - `store`, `ingest`, `pricing`, `aggregate`, `gauge` — engine (Stack A).
 
 pub mod aggregate;
-pub mod archive;
 pub mod gauge;
 pub mod ingest;
 pub mod model;
@@ -18,12 +17,9 @@ pub mod query;
 pub mod settings;
 pub mod sources;
 pub mod store;
+pub mod sync;
 pub mod time;
 
-pub use archive::{
-    ArchiveError, ArchiveProbe, ArchiveSink, ArchiveStatus, FolderSink, GetOutcome, MachineInfo,
-    ObjectMeta, PullIssue, PullReport, PushReport,
-};
 pub use ingest::{
     DetectedSource, Engine, IngestError, IngestIssue, IngestIssueKind, IngestReport,
     SourceIngestReport,
@@ -37,4 +33,8 @@ pub use query::{
 };
 pub use settings::Settings;
 pub use store::{Origin, Queries, Reader, Store, StoreError};
+pub use sync::{
+    LocalRollup, MachineInfo, PendingRollup, RemoteMachine, Rollup, SyncDirection, SyncMachine,
+    SyncStatus,
+};
 pub use time::DayBoundary;

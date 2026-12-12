@@ -1,6 +1,5 @@
 //! `agentbar`: the AgentBar CLI. It shares the app's database.
 
-mod archive;
 mod gauge;
 mod heatmap;
 mod ingest;
@@ -8,6 +7,7 @@ mod reports;
 mod sources;
 mod style;
 mod summary;
+mod sync;
 
 use agentbar_core::{
     DateRange, DayBoundary, Engine, Env, Filter, IngestError, Metric, Reader, SourceKind, Store,
@@ -62,11 +62,8 @@ enum Command {
     Sources(sources::SourcesArgs),
     /// Scan the logs now
     Ingest(ingest::IngestArgs),
-    /// Durable history archive (iCloud Drive or a folder)
-    Archive {
-        #[command(subcommand)]
-        action: archive::Action,
-    },
+    /// What the app's iCloud sync has uploaded and downloaded
+    Sync,
 }
 
 /// Date range and source filter shared by the report commands.
@@ -261,8 +258,8 @@ fn run(cli: Cli, env: Env) -> Result<(), String> {
         Some(c) => c,
     };
     let engine = open_engine(cli.db, &env)?;
-    if let Command::Archive { action } = command {
-        return archive::run(&engine, &env, action);
+    if let Command::Sync = command {
+        return sync::run(&engine);
     }
     let boundary = engine
         .store()
@@ -289,7 +286,7 @@ fn run(cli: Cli, env: Env) -> Result<(), String> {
         Command::Weekly(args) => reports::weekly(&ctx, &args),
         Command::Gauge(args) => gauge::run(&ctx, &args),
         Command::Heatmap(args) => heatmap::run(&ctx, &args),
-        Command::Archive { .. } => unreachable!("handled above"),
+        Command::Sync => unreachable!("handled above"),
     }
 }
 

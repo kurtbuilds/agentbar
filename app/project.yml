@@ -53,9 +53,12 @@ targets:
         INFOPLIST_KEY_NSHumanReadableCopyright: MIT License
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: NO
-        CODE_SIGN_STYLE: Manual
-        CODE_SIGN_IDENTITY: "-"
-        DEVELOPMENT_TEAM: ""
+        # iCloud sync (CloudKit) needs a real team, the iCloud entitlement and a provisioning
+        # profile; automatic signing creates the profile (`-allowProvisioningUpdates`).
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "Apple Development"
+        DEVELOPMENT_TEAM: 559LGFZ96Q
+        CODE_SIGN_ENTITLEMENTS: AgentBar/AgentBar.entitlements
         ENABLE_PREVIEWS: YES
   AgentBarTests:
     type: bundle.unit-test

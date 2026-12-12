@@ -1,5 +1,4 @@
 import Foundation
-import SQLite3
 import Testing
 @testable import AgentBar
 
@@ -20,8 +19,6 @@ import Testing
         let paths = AppPaths.relocated(to: dir)
         #expect(paths.isRelocated)
         #expect(paths.database.path.hasPrefix(dir.path))
-        #expect(paths.iCloudDriveRoot.path.hasPrefix(dir.path))
-        #expect(provider.archiveRoot(.iCloudDrive)?.path.hasPrefix(dir.path) == true)
         #expect(FileManager.default.fileExists(atPath: paths.database.path))
     }
 
@@ -51,105 +48,55 @@ import Testing
         #expect(back.rolloverHour == 2 && back.onboardingCompleted && !back.showUnpricedWarnings)
     }
 
-    @Test func archiveStatusProbeAndBackup() async throws {
+    @Test func syncStatusStartsEmpty() async throws {
         defer { cleanUp() }
-        let status = try await provider.archiveStatus()
-        #expect(status.destination == .iCloudDrive)
-        #expect(status.availability == .available)
-        #expect(status.machines.isEmpty && status.lastPush == nil)
-        let probe = try await provider.probeArchiveDestination(.iCloudDrive)
-        #expect(probe.availability == .available && probe.existing == nil)
-        let missing = try await provider.probeArchiveDestination(.folder(path: dir.appending(path: "nope/deeper").path))
-        #expect(missing.availability == .unavailable(.folderMissing))
-        await #expect(throws: ArchiveError.unsupportedDestination) {
-            try await provider.setArchiveDestination(.webService)
-        }
-        try await provider.backUpNow()
-        let after = try await provider.archiveStatus()
-        #expect(after.lastPush != nil)
-        // Nothing to back up yet: the backup succeeds but this Mac isn't listed (no history).
-        #expect(after.machines.isEmpty && !after.hasExistingArchive)
-        #expect(try await provider.probeArchiveDestination(.iCloudDrive).existing == nil)
-        try await provider.setArchiveDestination(.thisMacOnly)
-        #expect(try await provider.archiveStatus().availability == .notApplicable)
-        await #expect(throws: ArchiveError.noArchive) { try await provider.backUpNow() }
+        let status = try await provider.syncStatus()
+        #expect(status.lastUpload == nil && status.lastDownload == nil && status.lastError == nil)
+        #expect(status.pendingRollups == 0 && status.otherMacs.isEmpty)
+        #expect(try await provider.pendingRollups().isEmpty)
+        let me = try await provider.thisMachine()
+        #expect(!me.machineId.isEmpty)
     }
 
-    @Test func destinationIsStoredAndSwitchingKeepsTheArchive() async throws {
+    /// What `CloudSync` does with a downloaded record: other Macs' rollups join every query,
+    /// and show up as a Mac in the status.
+    @Test func downloadedRollupsJoinQueriesAndStatus() async throws {
         defer { cleanUp() }
-        try await provider.backUpNow()
-        let picked = dir.appending(path: "Picked")
-        try FileManager.default.createDirectory(at: picked, withIntermediateDirectories: true)
-        try await provider.setArchiveDestination(.folder(path: picked.path))
-        #expect(try await provider.backUpInBackground() != nil)
+        let hour = Int64(Date().timeIntervalSince1970 / 3600) * 3_600_000 - 2 * 3_600_000
+        let rollup = CoreRollup(
+            name: "other-\(hour)-0000000000000001", machineId: "other", hourMs: hour, source: .claude,
+            model: "claude-sonnet-4-5", project: "/work/app",
+            tokens: CoreTokens(input: 1_000, output: 200, reasoning: 0, cacheRead: 5_000, cacheWrite5m: 0, cacheWrite1h: 0),
+            costUsd: 1.25, unpricedTokens: 0, events: 7)
+        let mac = CoreMachineInfo(
+            machineId: "other", name: "Mac Studio", hardwareModel: "Mac16,9", appVersion: "0.1.0", updatedMs: hour)
+        #expect(try await provider.applyRemote(rollups: [rollup], machines: [mac], deleted: [], token: Data([9])) == 1)
+        #expect(try await provider.changeToken() == Data([9]))
 
-        // Reopened, the provider uses the stored destination.
-        let reopened = try RustUsageProvider(paths: .relocated(to: dir), timeZone: .current)
-        let status = try await reopened.archiveStatus()
-        #expect(status.destination == .folder(path: picked.path))
-        #expect(status.location?.hasPrefix(picked.path) == true)
-        #expect(status.lastPush != nil && status.machines.isEmpty)
+        let all = try await provider.summary(UsageQuery()).allTime
+        #expect(all.events == 7)
+        #expect(abs(all.costUSD - 1.25) < 1e-9)
+        let status = try await provider.syncStatus()
+        #expect(status.otherMacs.map(\.name) == ["Mac Studio"])
+        #expect(status.otherMacs.first?.events == 7)
 
-        // A folder that can't be written: nothing changes.
-        let file = dir.appending(path: "a-file")
-        try Data().write(to: file)
-        await #expect(throws: ArchiveError.self) {
-            try await reopened.setArchiveDestination(.folder(path: file.path))
-        }
-        #expect(try await reopened.archiveStatus().destination == .folder(path: picked.path))
+        // The record round-trips through CloudKit's representation unchanged.
+        let record = CloudSync.record(rollup)
+        #expect(CloudSync.rollup(from: record) == rollup)
 
-        try await reopened.setArchiveDestination(.thisMacOnly)
-        #expect(try await reopened.backUpInBackground() == nil)
-        let again = try RustUsageProvider(paths: .relocated(to: dir), timeZone: .current)
-        #expect(try await again.archiveStatus().destination == .thisMacOnly)
+        try await provider.clearRemote()
+        #expect(try await provider.changeToken() == nil)
+        #expect(try await provider.summary(UsageQuery()).allTime.events == 0)
+        #expect(try await provider.syncStatus().otherMacs.isEmpty)
     }
 
-    /// Writes `machines/<id>/machine.json` and, for each month, a snapshot declaring `rows` rows.
-    private func writeMachine(_ id: String, name: String, months: [String], rows: Int = 3) throws {
-        let folder = try #require(provider.archiveRoot(.iCloudDrive)).appending(path: "machines/\(id)")
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let manifest = #"{"format": 1, "machine_id": "\#(id)", "name": "\#(name)", "first_push_ms": null, "last_push_ms": null}"#
-        try Data(manifest.utf8).write(to: folder.appending(path: "machine.json"))
-        for month in months {
-            var db: OpaquePointer?
-            #expect(sqlite3_open(folder.appending(path: "events-\(month).sqlite").path, &db) == SQLITE_OK)
-            let sql = """
-                CREATE TABLE snapshot_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-                INSERT INTO snapshot_meta VALUES ('format', '1'), ('machine_id', '\(id)'),
-                    ('month', '\(month)'), ('exported_ms', '0'), ('rows', '\(rows)');
-                """
-            #expect(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
-            sqlite3_close(db)
-        }
-    }
-
-    @Test func onlyMachinesWithHistoryAreListedOrOffered() async throws {
+    @Test func syncResultsAreRecorded() async throws {
         defer { cleanUp() }
-        // A Mac that has backed up history; one that only wrote machine.json (earlier versions did
-        // that on every push); one whose only snapshot is empty.
-        try writeMachine("aaaa", name: "Mac mini", months: ["2026-05", "2026-06"])
-        try writeMachine("bbbb", name: "Restore-only Mac", months: [])
-        try writeMachine("cccc", name: "Handed-off Mac", months: ["2026-04"], rows: 0)
-
-        let probe = try await provider.probeArchiveDestination(.iCloudDrive)
-        let existing = try #require(probe.existing)
-        #expect(existing.machines.map(\.name) == ["Mac mini"])
-        #expect(existing.events == 6)
-        #expect(existing.summary.hasPrefix("1 Mac, since "))
-
-        // Settings lists every Mac with a snapshot (it doesn't open them), never an empty folder.
-        let status = try await provider.archiveStatus()
-        #expect(status.machines.map(\.name) == ["Mac mini", "Handed-off Mac"])
-        #expect(status.hasExistingArchive)
-    }
-
-    @Test func destinationKeysRoundTrip() {
-        defer { cleanUp() }
-        for d: ArchiveDestination in [.iCloudDrive, .thisMacOnly, .webService, .folder(path: "/Volumes/NAS/x")] {
-            #expect(ArchiveDestination(key: d.key) == d)
-        }
-        #expect(ArchiveDestination(key: "folder:") == nil)
-        #expect(ArchiveDestination(key: "bogus") == nil)
+        try await provider.recordSyncResult(upload: true, error: "Your iCloud storage is full.")
+        #expect(try await provider.syncStatus().lastError == "Your iCloud storage is full.")
+        try await provider.recordSyncResult(upload: true, error: nil)
+        let status = try await provider.syncStatus()
+        #expect(status.lastError == nil && status.lastUpload != nil)
     }
 
     @Test func coreDatesMapToLocalMidnight() {
@@ -158,8 +105,6 @@ import Testing
         let date = Date(d)
         #expect(RustUsageProvider.calendar.startOfDay(for: date) == date)
         #expect(CoreDate(date) == d)
-        #expect(CoreDate(month: "2026-11") == CoreDate(year: 2026, month: 11, day: 1))
-        #expect(CoreDate(month: "garbage") == nil)
     }
 }
 

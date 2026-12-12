@@ -475,8 +475,10 @@ fn migrates_a_v1_database() {
     // Existing rows were ingested here; their log is unknown.
     assert_eq!(got.origin_machine.as_deref(), Some(s.machine_id()));
     assert_eq!(got.origin_file, None);
-    // ...and are backed up on the first push.
-    assert_eq!(s.dirty_months().unwrap(), ["1970-01"]);
+    // ...and are uploaded on the first sync.
+    let pending = s.rollup_pending().unwrap();
+    assert_eq!(pending.len(), 1);
+    assert!(!pending[0].delete);
     // Any versioned parser replaces legacy rows.
     s.upsert_events(&[versioned("k", 1, tb(5, 0, 0), 1)])
         .unwrap();

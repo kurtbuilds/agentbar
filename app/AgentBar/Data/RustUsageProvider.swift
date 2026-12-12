@@ -1,5 +1,4 @@
 import Foundation
-import Synchronization
 
 /// `UsageProvider` over the Rust core (`AgentBarCore`).
 ///
@@ -8,31 +7,21 @@ import Synchronization
 /// - `reads` is **concurrent**: queries, settings and status reads. The core answers them from
 ///   its own reader connections (or a separate short-operation connection), so they never wait
 ///   behind an ingest.
-/// - `writes` is **serial**: ingest, deleting data and archive transfers, in submission order.
-final class RustUsageProvider: UsageProvider {
+/// - `writes` is **serial**: ingest, deleting data and storing downloaded rollups, in submission order.
+final class RustUsageProvider: UsageProvider, SyncStore {
     private let core: AgentBarCore
-    private let paths: AppPaths
     private let reads = BlockingCoreExecutor(label: "com.kurtbuilds.AgentBar.core.reads", concurrent: true)
     private let writes = BlockingCoreExecutor(label: "com.kurtbuilds.AgentBar.core.writes", qos: .utility)
-    /// The archive destination, stored in the core's settings (`archive.destination`).
-    /// `stored` is false until one was ever chosen (onboarding): iCloud Drive is the default,
-    /// but there's nothing to copy from it on the first choice.
-    private let destination: Mutex<(current: ArchiveDestination, stored: Bool)>
-    private let downloads: ICloudDownloads
 
     static var calendar: Calendar { DashboardModel.calendar }
 
-    init(paths: AppPaths = .current, timeZone: TimeZone = .current, downloads: ICloudDownloads? = nil) throws {
-        self.paths = paths
-        self.downloads = downloads ?? .system(paths)
+    init(paths: AppPaths = .current, timeZone: TimeZone = .current) throws {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0"
         do {
             core = try AgentBarCore.open(dbPath: paths.database.path, timeZone: timeZone.identifier, appVersion: version)
         } catch {
             throw CoreFailure(error)
         }
-        let stored = (try? core.archiveDestination()).flatMap { $0 }.flatMap(ArchiveDestination.init(key:))
-        destination = Mutex((stored ?? .iCloudDrive, stored != nil))
     }
 
     /// The machine's time zone changed: day boundaries move.
@@ -167,133 +156,54 @@ final class RustUsageProvider: UsageProvider {
         return try await write { try $0.refreshPrices(modelsDevJson: text) }.changed
     }
 
-    // MARK: Archive
+    // MARK: iCloud sync
 
-    /// The archive folder (`…/AgentBar`) of `destination`; `nil` when there is none.
-    func archiveRoot(_ destination: ArchiveDestination) -> URL? {
-        switch destination {
-        case .iCloudDrive: paths.iCloudDriveRoot.appending(path: "AgentBar", directoryHint: .isDirectory)
-        case .folder(let path): URL(fileURLWithPath: path, isDirectory: true).appending(path: "AgentBar")
-        case .webService, .thisMacOnly: nil
-        }
+    @concurrent func syncStatus() async throws -> SyncStatus {
+        SyncStatus(try await read { try $0.syncStatus() })
     }
 
-    private var currentDestination: ArchiveDestination { destination.withLock { $0.current } }
-
-    @concurrent func archiveStatus() async throws -> ArchiveStatus {
-        let destination = currentDestination
-        let root = archiveRoot(destination)
-        let s = try await read { try $0.archiveStatus(root: root?.path) }
-        return ArchiveStatus(s, destination: destination, root: root)
+    @concurrent func thisMachine() async throws -> CoreMachineInfo {
+        try await read { $0.syncThisMachine() }
     }
 
-    @concurrent func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe {
-        guard destination.isSupported else { throw ArchiveError.unsupportedDestination }
-        guard let root = archiveRoot(destination) else {
-            return ArchiveProbe(destination: destination, availability: .notApplicable)
-        }
-        let p = try await read { try $0.archiveProbe(root: root.path) }
-        let availability = ArchiveAvailability(available: p.available, listError: p.listError, destination: destination)
-        var existing: ExistingArchive?
-        if availability.isAvailable && p.hasArchive {
-            let machines = p.machines.filter { !$0.isSelf }.map(ArchiveMachine.init)
-            existing = ExistingArchive(
-                machines: machines, firstDay: machines.compactMap(\.firstDay).min(), events: Int(p.events))
-        }
-        return ArchiveProbe(destination: destination, availability: availability, existing: existing)
+    @concurrent func pendingRollups() async throws -> [CorePendingRollup] {
+        try await read { try $0.syncPending() }
     }
 
-    @discardableResult
-    @concurrent func setArchiveDestination(
-        _ destination: ArchiveDestination, progress: @escaping @Sendable (Int) -> Void
-    ) async throws -> ArchiveMoveReport {
-        guard destination.isSupported else { throw ArchiveError.unsupportedDestination }
-        let to = archiveRoot(destination)
-        if to != nil {
-            let probe = try await probeArchiveDestination(destination)
-            if let reason = probe.availability.unavailableReason {
-                throw ArchiveError.destinationUnavailable(reason)
-            }
-        }
-        let (current, stored) = self.destination.withLock { $0 }
-        let from = stored ? archiveRoot(current) : nil
-        if let from, let to, from != to {
-            await waitForDownloads(in: from, progress: progress)
-        }
-        // The core copies the old archive's files (remembering any that are still placeholders),
-        // then switches and pushes this Mac's history.
-        let report: CoreSwitchReport
-        do {
-            report = try await write { core in
-                try core.setArchiveDestination(destination: destination.key, fromRoot: from?.path, toRoot: to?.path)
-            }
-        } catch let failure as CoreFailure {
-            throw failure.archiveError(destination)
-        }
-        self.destination.withLock { $0 = (destination, true) }
-        _ = downloads.request(report.notLocalPaths)
-        return ArchiveMoveReport(copied: Int(report.copied), awaitingDownload: Int(report.notLocal))
+    @concurrent func localRollups(_ names: [String]) async throws -> [CoreLocalRollup] {
+        try await read { try $0.syncLocalRollups(names: names) }
     }
 
-    /// Asks iCloud to download the other Macs' files in `root` that are placeholders, and waits
-    /// (at most `downloads.timeout`) until they're local. Gives up early if they can't be
-    /// downloaded or the task is cancelled; whatever is still missing is copied later.
-    private func waitForDownloads(in root: URL, progress: @escaping @Sendable (Int) -> Void) async {
-        let path = root.path
-        func remainingFiles() async -> [String]? {
-            try? await read { try $0.archiveNotLocalPaths(root: path) }
-        }
-        guard var remaining = await remainingFiles(), !remaining.isEmpty else { return }
-        progress(remaining.count)
-        guard downloads.request(remaining) else { return }
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: downloads.timeout)
-        while !remaining.isEmpty, clock.now < deadline {
-            do { try await Task.sleep(for: downloads.pollInterval) } catch { return }
-            remaining = await remainingFiles() ?? remaining
-            progress(remaining.count)
-        }
+    @concurrent func rollupSent(_ name: String, seq: Int64) async throws {
+        try await read { try $0.syncRollupSent(name: name, seq: seq) }
     }
 
-    @concurrent func backUpInBackground() async throws -> ArchivePushReport? {
-        let destination = currentDestination
-        guard let root = archiveRoot(destination) else { return nil }
-        do {
-            let r = try await write { try $0.archivePush(root: root.path, wait: false) }
-            return ArchivePushReport(filesWritten: r.monthsWritten.count, finishedAt: Date(ms: r.finishedMs))
-        } catch let failure as CoreFailure {
-            if case .Busy = failure.error { return nil }
-            throw failure.archiveError(destination)
-        }
+    @concurrent func rollupDeleted(_ name: String, seq: Int64) async throws {
+        try await read { try $0.syncRollupDeleted(name: name, seq: seq) }
     }
 
-    @discardableResult
-    @concurrent func backUpNow() async throws -> ArchivePushReport {
-        let destination = currentDestination
-        guard let root = archiveRoot(destination) else { throw ArchiveError.noArchive }
-        do {
-            let r = try await write { try $0.archivePush(root: root.path, wait: true) }
-            return ArchivePushReport(filesWritten: r.monthsWritten.count, finishedAt: Date(ms: r.finishedMs))
-        } catch let failure as CoreFailure {
-            throw failure.archiveError(destination)
-        }
+    @concurrent func changeToken() async throws -> Data? {
+        try await read { try $0.syncChangeToken() }
     }
 
-    @discardableResult
-    @concurrent func pullArchive() async throws -> ArchivePullReport {
-        let destination = currentDestination
-        guard let root = archiveRoot(destination) else { throw ArchiveError.noArchive }
-        do {
-            let r = try await write { try $0.archivePull(root: root.path) }
-            let others = try await read { try $0.archiveStatus(root: root.path) }.machines.filter { !$0.isSelf }
-            // Snapshots here, and files an earlier move left behind, that are still placeholders.
-            _ = downloads.request(r.notLocalPaths + r.pendingCopyPaths)
-            return ArchivePullReport(
-                importedEvents: Int(r.eventsUpserted), machines: others.count, finishedAt: Date(ms: r.finishedMs),
-                notDownloaded: r.notLocalPaths.count)
-        } catch let failure as CoreFailure {
-            throw failure.archiveError(destination)
-        }
+    @concurrent func applyRemote(
+        rollups: [CoreRollup], machines: [CoreMachineInfo], deleted: [String], token: Data?
+    ) async throws -> Int {
+        Int(try await write {
+            try $0.syncApplyRemote(rollups: rollups, machines: machines, deleted: deleted, token: token)
+        })
+    }
+
+    @concurrent func clearRemote() async throws {
+        _ = try await write { try $0.syncClearRemote() }
+    }
+
+    @concurrent func resetSync() async throws {
+        _ = try await read { try $0.syncReset() }
+    }
+
+    @concurrent func recordSyncResult(upload: Bool, error: String?) async throws {
+        try await read { try $0.syncRecordResult(send: upload, error: error) }
     }
 }
 
@@ -312,22 +222,8 @@ struct CoreFailure: LocalizedError, Equatable {
     var errorDescription: String? {
         switch error {
         case .Busy: "Another AgentBar process is updating the database. Try again in a moment."
-        case .DestinationUnavailable(let path): "The archive at \(Fmt.abbreviatingHome(path)) can't be reached."
         case .Failed(let message): message
         }
-    }
-
-    /// The app's archive error for a failure while using `destination`.
-    func archiveError(_ destination: ArchiveDestination) -> any Error {
-        guard case .DestinationUnavailable = error else { return self }
-        return ArchiveError.destinationUnavailable(ArchiveUnavailableReason.unreachable(destination))
-    }
-}
-
-extension ArchiveUnavailableReason {
-    /// Why `destination`'s folder can't be reached when the core reports it unavailable.
-    static func unreachable(_ destination: ArchiveDestination) -> ArchiveUnavailableReason {
-        destination == .iCloudDrive ? .iCloudDriveOff : .folderMissing
     }
 }
 
@@ -347,13 +243,6 @@ extension CoreDate {
     init(_ date: Date) {
         let c = RustUsageProvider.calendar.dateComponents([.year, .month, .day], from: date)
         self.init(year: Int32(c.year ?? 1970), month: UInt32(c.month ?? 1), day: UInt32(c.day ?? 1))
-    }
-
-    /// The first day of `'YYYY-MM'`.
-    init?(month: String) {
-        let parts = month.split(separator: "-").compactMap { Int($0) }
-        guard parts.count == 2 else { return nil }
-        self.init(year: Int32(parts[0]), month: UInt32(parts[1]), day: 1)
     }
 }
 
@@ -450,53 +339,32 @@ extension CoreSettings {
     }
 }
 
-extension ArchiveAvailability {
-    init(available: Bool, listError: String?, destination: ArchiveDestination) {
-        if !available {
-            self = .unavailable(.unreachable(destination))
-        } else if let listError {
-            self = .unavailable(.other(listError))
-        } else if case .folder(let path) = destination, !FileManager.default.isWritableFile(atPath: path) {
-            self = .unavailable(.readOnly)
-        } else {
-            self = .available
-        }
-    }
-}
-
-extension ArchiveMachine {
-    init(_ m: CoreArchiveMachine) {
-        let cal = RustUsageProvider.calendar
-        let lastPush = m.lastPushMs.map(Date.init(ms:))
-        let first = m.months.first.flatMap(CoreDate.init(month:)).map(Date.init)
-        let lastMonthEnd = m.months.last.flatMap(CoreDate.init(month:)).map(Date.init).flatMap {
-            cal.date(byAdding: DateComponents(month: 1, day: -1), to: $0)
-        }
-        let last: Date? = switch (lastMonthEnd, lastPush.map { cal.startOfDay(for: $0) }) {
-        case (let end?, let push?): min(end, push)
-        case (let end, let push): end ?? push
-        }
-        let name = m.name.isEmpty ? (m.hardwareModel.isEmpty ? "Unknown Mac" : m.hardwareModel) : m.name
-        self.init(id: m.machineId, name: name, isThisMac: m.isSelf, lastPush: lastPush, firstDay: first, lastDay: last)
-    }
-}
-
-extension ArchiveStatus {
-    init(_ s: CoreArchiveStatus, destination: ArchiveDestination, root: URL?) {
-        let machines = s.machines.map(ArchiveMachine.init)
+extension SyncStatus {
+    init(_ s: CoreSyncStatus) {
         let gap: DateInterval? = switch (s.scanGapStartMs, s.scanGapEndMs) {
         case (let start?, let end?) where end >= start: DateInterval(start: Date(ms: start), end: Date(ms: end))
         default: nil
         }
         self.init(
-            destination: destination, location: root?.path,
-            availability: root == nil
-                ? .notApplicable
-                : ArchiveAvailability(available: s.available, listError: s.listError, destination: destination),
-            lastPush: s.lastPushMs.map(Date.init(ms:)), lastPull: s.lastPullMs.map(Date.init(ms:)),
-            lastError: s.lastError, machines: machines, hasExistingArchive: !machines.isEmpty,
-            filesNotDownloaded: Int(s.machines.filter { !$0.isSelf }.reduce(0) { $0 + $1.notLocal }),
-            filesAwaitingCopy: Int(s.pendingCopy),
+            lastUpload: s.lastSendMs.map(Date.init(ms:)), lastDownload: s.lastFetchMs.map(Date.init(ms:)),
+            lastError: s.lastError, pendingRollups: Int(s.pendingRollups),
+            otherMacs: s.machines.map(SyncedMac.init),
             lastScan: s.lastIngestMs.map(Date.init(ms:)), scanGap: gap)
+    }
+}
+
+extension SyncedMac {
+    init(_ m: CoreSyncMachine) {
+        let cal = RustUsageProvider.calendar
+        let info = m.info
+        let name = switch (info?.name, info?.hardwareModel) {
+        case (let name?, _) where !name.isEmpty: name
+        case (_, let model?) where !model.isEmpty: model
+        default: "Unknown Mac"
+        }
+        self.init(
+            id: m.machineId, name: name, lastSeen: info.map { Date(ms: $0.updatedMs) },
+            firstDay: cal.startOfDay(for: Date(ms: m.firstHourMs)), lastDay: cal.startOfDay(for: Date(ms: m.lastHourMs)),
+            events: Int(clamping: m.events))
     }
 }

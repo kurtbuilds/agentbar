@@ -1,14 +1,14 @@
 //! Plain FFI records mirroring the app's Swift models (`UsageModels.swift`,
-//! `ArchiveModels.swift`), and their conversions from the core types.
+//! `SyncModels.swift`), and their conversions from the core types.
 //!
 //! Every name has a `Core` prefix so the generated Swift types never collide
-//! with the app's own (`UsageSummary`, `ArchiveStatus`, ...). Times are unix
+//! with the app's own (`UsageSummary`, `SyncStatus`, ...). Times are unix
 //! milliseconds; logical days are [`CoreDate`]s.
 
-use agentbar_core::archive::{self, ArchiveMachine};
 use agentbar_core::{
-    Amount, DayPoint, Filter, Gauge, GaugeMode, HeatCell, IngestReport, Metric, ProjectRow,
-    PullReport, PushReport, SourceKind, Summary, TokenBreakdown, WeekPoint, WeekdayPoint,
+    Amount, DayPoint, Filter, Gauge, GaugeMode, HeatCell, IngestReport, LocalRollup, Metric,
+    PendingRollup, ProjectRow, RemoteMachine, Rollup, SourceKind, Summary, SyncMachine, SyncStatus,
+    TokenBreakdown, WeekPoint, WeekdayPoint,
 };
 use chrono::{Datelike, NaiveDate};
 
@@ -367,166 +367,186 @@ impl From<IngestReport> for CoreIngestReport {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct CoreArchiveMachine {
-    pub machine_id: String,
-    pub is_self: bool,
-    /// From `machine.json`; empty if unknown.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CoreRollup {
+    /// CloudKit record name.
     pub name: String,
-    pub hardware_model: String,
-    pub first_push_ms: Option<i64>,
-    pub last_push_ms: Option<i64>,
-    /// `'YYYY-MM'` months with a snapshot, oldest first.
-    pub months: Vec<String>,
-    /// Snapshots not downloaded from iCloud yet.
-    pub not_local: u64,
+    pub machine_id: String,
+    /// UTC hour start, unix ms.
+    pub hour_ms: i64,
+    pub source: CoreSource,
+    pub model: String,
+    pub project: Option<String>,
+    pub tokens: CoreTokens,
+    pub cost_usd: f64,
+    pub unpriced_tokens: u64,
+    pub events: u64,
 }
 
-impl From<ArchiveMachine> for CoreArchiveMachine {
-    fn from(m: ArchiveMachine) -> CoreArchiveMachine {
-        let manifest = m.manifest.unwrap_or_default();
-        CoreArchiveMachine {
-            machine_id: m.machine_id,
-            is_self: m.is_self,
-            name: manifest.name,
-            hardware_model: manifest.hardware_model,
-            first_push_ms: manifest.first_push_ms,
-            last_push_ms: manifest.last_push_ms,
-            months: m.months,
-            not_local: m.not_local,
+impl From<Rollup> for CoreRollup {
+    fn from(r: Rollup) -> CoreRollup {
+        CoreRollup {
+            name: r.name,
+            machine_id: r.machine_id,
+            hour_ms: r.hour_ms,
+            source: r.source.into(),
+            model: r.model,
+            project: r.project,
+            tokens: r.tokens.into(),
+            cost_usd: r.cost_usd,
+            unpriced_tokens: r.unpriced_tokens,
+            events: r.events,
+        }
+    }
+}
+
+impl From<CoreRollup> for Rollup {
+    fn from(r: CoreRollup) -> Rollup {
+        let t = r.tokens;
+        Rollup {
+            name: r.name,
+            machine_id: r.machine_id,
+            hour_ms: r.hour_ms,
+            source: r.source.into(),
+            model: r.model,
+            project: r.project,
+            tokens: TokenBreakdown {
+                input: t.input,
+                output: t.output,
+                reasoning: t.reasoning,
+                cache_read: t.cache_read,
+                cache_write_5m: t.cache_write_5m,
+                cache_write_1h: t.cache_write_1h,
+            },
+            cost_usd: r.cost_usd,
+            unpriced_tokens: r.unpriced_tokens,
+            events: r.events,
+        }
+    }
+}
+
+/// A local rollup and the change counter it was built at.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CoreLocalRollup {
+    pub rollup: CoreRollup,
+    pub seq: i64,
+}
+
+impl From<LocalRollup> for CoreLocalRollup {
+    fn from(l: LocalRollup) -> CoreLocalRollup {
+        CoreLocalRollup {
+            rollup: l.rollup.into(),
+            seq: l.seq,
+        }
+    }
+}
+
+/// A record of this Mac to save, or to delete.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CorePendingRollup {
+    pub name: String,
+    pub delete: bool,
+    /// Change counter to hand back with a delete.
+    pub seq: i64,
+}
+
+impl From<PendingRollup> for CorePendingRollup {
+    fn from(p: PendingRollup) -> CorePendingRollup {
+        CorePendingRollup {
+            name: p.name,
+            delete: p.delete,
+            seq: p.seq,
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct CoreArchiveStatus {
+pub struct CoreMachineInfo {
     pub machine_id: String,
-    /// The archive folder (`…/AgentBar`); empty for "Only on this Mac".
-    pub destination: String,
-    pub available: bool,
-    pub list_error: Option<String>,
-    pub last_push_ms: Option<i64>,
-    pub last_pull_ms: Option<i64>,
+    pub name: String,
+    pub hardware_model: String,
+    pub app_version: String,
+    pub updated_ms: i64,
+}
+
+impl From<RemoteMachine> for CoreMachineInfo {
+    fn from(m: RemoteMachine) -> CoreMachineInfo {
+        CoreMachineInfo {
+            machine_id: m.machine_id,
+            name: m.name,
+            hardware_model: m.hardware_model,
+            app_version: m.app_version,
+            updated_ms: m.updated_ms,
+        }
+    }
+}
+
+impl From<CoreMachineInfo> for RemoteMachine {
+    fn from(m: CoreMachineInfo) -> RemoteMachine {
+        RemoteMachine {
+            machine_id: m.machine_id,
+            name: m.name,
+            hardware_model: m.hardware_model,
+            app_version: m.app_version,
+            updated_ms: m.updated_ms,
+        }
+    }
+}
+
+/// Another Mac whose rollups are stored here.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoreSyncMachine {
+    pub machine_id: String,
+    /// From its machine record, once downloaded.
+    pub info: Option<CoreMachineInfo>,
+    pub rollups: u64,
+    pub events: u64,
+    pub first_hour_ms: i64,
+    pub last_hour_ms: i64,
+}
+
+impl From<SyncMachine> for CoreSyncMachine {
+    fn from(m: SyncMachine) -> CoreSyncMachine {
+        CoreSyncMachine {
+            machine_id: m.machine_id,
+            info: m.info.map(Into::into),
+            rollups: m.rollups,
+            events: m.events,
+            first_hour_ms: m.first_hour_ms,
+            last_hour_ms: m.last_hour_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoreSyncStatus {
+    pub machine_id: String,
+    pub last_send_ms: Option<i64>,
+    pub last_fetch_ms: Option<i64>,
     pub last_error: Option<String>,
     pub last_error_ms: Option<i64>,
     pub last_ingest_ms: Option<i64>,
     pub scan_gap_start_ms: Option<i64>,
     pub scan_gap_end_ms: Option<i64>,
-    pub dirty_months: Vec<String>,
+    pub pending_rollups: u64,
     pub local_events: u64,
-    pub import_errors: u64,
-    pub machines: Vec<CoreArchiveMachine>,
-    /// Files an earlier destination change could not copy yet because they
-    /// were iCloud placeholders; copied here once downloaded.
-    pub pending_copy: u64,
+    pub machines: Vec<CoreSyncMachine>,
 }
 
-impl From<archive::ArchiveStatus> for CoreArchiveStatus {
-    fn from(s: archive::ArchiveStatus) -> CoreArchiveStatus {
-        CoreArchiveStatus {
+impl From<SyncStatus> for CoreSyncStatus {
+    fn from(s: SyncStatus) -> CoreSyncStatus {
+        CoreSyncStatus {
             machine_id: s.machine_id,
-            destination: s.destination,
-            available: s.available,
-            list_error: s.list_error,
-            last_push_ms: s.last_push_ms,
-            last_pull_ms: s.last_pull_ms,
+            last_send_ms: s.last_send_ms,
+            last_fetch_ms: s.last_fetch_ms,
             last_error: s.last_error,
             last_error_ms: s.last_error_ms,
             last_ingest_ms: s.last_ingest_ms,
             scan_gap_start_ms: s.scan_gap.map(|g| g.0),
             scan_gap_end_ms: s.scan_gap.map(|g| g.1),
-            dirty_months: s.dirty_months,
+            pending_rollups: s.pending_rollups,
             local_events: s.local_events,
-            import_errors: s.import_errors.len() as u64,
             machines: s.machines.into_iter().map(Into::into).collect(),
-            pending_copy: 0,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct CoreArchiveProbe {
-    pub destination: String,
-    pub available: bool,
-    pub list_error: Option<String>,
-    /// Holds history from a machine other than this one.
-    pub has_archive: bool,
-    pub machines: Vec<CoreArchiveMachine>,
-    /// Rows a restore would import (before dedupe).
-    pub events: u64,
-    pub not_local: u64,
-}
-
-impl From<archive::ArchiveProbe> for CoreArchiveProbe {
-    fn from(p: archive::ArchiveProbe) -> CoreArchiveProbe {
-        CoreArchiveProbe {
-            has_archive: p.has_archive(),
-            destination: p.destination,
-            available: p.available,
-            list_error: p.list_error,
-            machines: p.machines.into_iter().map(Into::into).collect(),
-            events: p.events,
-            not_local: p.not_local,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct CorePushReport {
-    pub months_written: Vec<String>,
-    pub rows_exported: u64,
-    pub finished_ms: i64,
-}
-
-impl From<PushReport> for CorePushReport {
-    fn from(r: PushReport) -> CorePushReport {
-        CorePushReport {
-            months_written: r.months_written,
-            rows_exported: r.rows_exported,
-            finished_ms: r.finished_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct CorePullReport {
-    pub files_seen: u64,
-    pub files_imported: u64,
-    pub events_upserted: u64,
-    pub rows_skipped: u64,
-    /// Absolute paths of snapshots iCloud has not downloaded yet; the app
-    /// asks the system to download them, and the next pull imports them.
-    pub not_local_paths: Vec<String>,
-    pub errors: Vec<String>,
-    pub finished_ms: i64,
-    /// Files left behind by an earlier destination change that were copied
-    /// here before this pull.
-    pub pending_copied: u64,
-    /// Absolute paths (in the old destination) of files still waiting to be
-    /// copied because iCloud has not downloaded them; the app asks for them.
-    pub pending_copy_paths: Vec<String>,
-}
-
-impl CorePullReport {
-    pub fn new(r: PullReport, root: &std::path::Path) -> CorePullReport {
-        CorePullReport {
-            files_seen: r.files_seen,
-            files_imported: r.files_imported,
-            events_upserted: r.events_upserted,
-            rows_skipped: r.rows_skipped,
-            not_local_paths: r
-                .not_local
-                .iter()
-                .map(|k| root.join(k).to_string_lossy().into_owned())
-                .collect(),
-            errors: r
-                .errors
-                .into_iter()
-                .map(|e| format!("{}: {}", e.key, e.message))
-                .collect(),
-            finished_ms: r.finished_ms,
-            pending_copied: 0,
-            pending_copy_paths: Vec::new(),
         }
     }
 }
@@ -546,21 +566,4 @@ impl From<agentbar_core::pricing::PriceRefresh> for CorePriceRefresh {
             repriced: r.repriced,
         }
     }
-}
-
-/// Outcome of `AgentBarCore::set_archive_destination`.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
-pub struct CoreSwitchReport {
-    /// Other Macs' files copied from the previous destination.
-    pub copied: u64,
-    /// Files the new destination already had (kept).
-    pub already_there: u64,
-    /// Files of the previous destination(s) that weren't on this Mac (iCloud
-    /// placeholders) and so weren't copied yet. They are remembered and
-    /// copied by a later `archive_pull` once downloaded.
-    pub not_local: u64,
-    /// Their absolute paths, for the app to request their download.
-    pub not_local_paths: Vec<String>,
-    /// This Mac's history written to the new destination, if any.
-    pub push: Option<CorePushReport>,
 }

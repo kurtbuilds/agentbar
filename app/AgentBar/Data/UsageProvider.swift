@@ -70,47 +70,11 @@ protocol UsageProvider: Sendable {
     @discardableResult
     @concurrent func applyModelsDev(_ json: Data) async throws -> Bool
 
-    // MARK: Archive
+    // MARK: iCloud sync
 
-    /// Destination, health (last push/pull, last error), the Macs found in the archive and the
-    /// last two ingest times. Cheap: reads `setting` plus a listing of the destination.
-    @concurrent func archiveStatus() async throws -> ArchiveStatus
-    /// Looks at a destination without choosing it or writing anything: is it reachable, and does
-    /// it already hold an archive (for the restore offer)?
-    @concurrent func probeArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveProbe
-    /// Switches the destination. When moving from one archive to another the core first copies
-    /// the existing archive files to the new place, then switches and pushes. An archive already
-    /// at the new place is merged on the next pull. Throws `ArchiveError.unsupportedDestination`
-    /// for `.webService` and `.destinationUnavailable` if the new place can't be written.
-    ///
-    /// Other Macs' files in the old destination that are iCloud placeholders are downloaded
-    /// first, waiting a bounded time; `progress` gets the number still downloading. Any that
-    /// haven't arrived are remembered and copied by a later pull (`filesAwaitingCopy`). Nothing
-    /// is ever removed from the old destination.
-    @discardableResult
-    @concurrent func setArchiveDestination(
-        _ destination: ArchiveDestination, progress: @escaping @Sendable (Int) -> Void
-    ) async throws -> ArchiveMoveReport
-    /// Pushes this Mac's changed months now ("Back up now").
-    @discardableResult
-    @concurrent func backUpNow() async throws -> ArchivePushReport
-    /// The automatic push (after an ingest that changed rows, and at quit): like `backUpNow`,
-    /// but returns `nil` instead of waiting when another process (the CLI) is ingesting, so
-    /// the caller retries later.
-    @concurrent func backUpInBackground() async throws -> ArchivePushReport?
-    /// Imports other machines' snapshots. On an empty local DB this is the restore;
-    /// afterwards it's the hourly pull. Re-importing is harmless.
-    @discardableResult
-    @concurrent func pullArchive() async throws -> ArchivePullReport
-}
-
-extension UsageProvider {
-    @concurrent func backUpInBackground() async throws -> ArchivePushReport? { try await backUpNow() }
-
-    @discardableResult
-    @concurrent func setArchiveDestination(_ destination: ArchiveDestination) async throws -> ArchiveMoveReport {
-        try await setArchiveDestination(destination, progress: { _ in })
-    }
+    /// Last upload and download, the last error, rollups waiting to upload, the other Macs whose
+    /// usage arrived through iCloud, and the last ingest. Cheap: reads the database only.
+    @concurrent func syncStatus() async throws -> SyncStatus
 }
 
 /// Runs blocking work (synchronous Rust/UniFFI calls) on a dedicated dispatch queue and suspends

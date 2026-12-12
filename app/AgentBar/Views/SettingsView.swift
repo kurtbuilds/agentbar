@@ -3,21 +3,21 @@ import SwiftUI
 enum SettingsTab: String, Sendable {
     case general
     case sources
-    case archive
+    case iCloud = "icloud"
 }
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
     @AppStorage(SettingsView.tabKey) private var tab = SettingsTab.general
 
-    /// `UserDefaults` key of the selected tab (also settable at launch: `-settingsTab archive`).
+    /// `UserDefaults` key of the selected tab (also settable at launch: `-settingsTab icloud`).
     static let tabKey = "settingsTab"
 
     var body: some View {
         TabView(selection: $tab) {
             Tab("General", systemImage: "gearshape", value: SettingsTab.general) { GeneralSettings() }
             Tab("Sources", systemImage: "externaldrive.connected.to.line.below", value: SettingsTab.sources) { SourcesSettings() }
-            Tab("Archive", systemImage: "archivebox", value: SettingsTab.archive) { ArchiveSettings() }
+            Tab("iCloud", systemImage: "icloud", value: SettingsTab.iCloud) { SyncSettings() }
         }
         .frame(width: 560)
         .task {
@@ -245,7 +245,7 @@ private struct SourceSettingsRow: View {
                 .padding(.leading, 34)
             if !status.enabled && status.storedEvents > 0 {
                 HStack {
-                    Text("\(status.storedEvents.formatted()) events archived")
+                    Text("\(status.storedEvents.formatted()) events stored")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     Spacer()

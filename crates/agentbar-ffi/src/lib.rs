@@ -4,10 +4,10 @@
 //! that nothing the UI asks for waits behind an ingest:
 //! - `reader`: the core's [`Reader`] pool. Every query and settings read goes
 //!   here; under WAL it never waits for a writer.
-//! - `writer`: the [`Engine`] for long writes (ingest, delete, archive push and
-//!   pull), behind a mutex. Calls queue behind each other.
+//! - `writer`: the [`Engine`] for long writes (ingest, delete, applying
+//!   downloaded rollups), behind a mutex. Calls queue behind each other.
 //! - `light`: a second [`Engine`] on its own connection for short operations
-//!   (settings and source flags, detection, archive status and probe). It
+//!   (settings and source flags, detection, sync bookkeeping). It
 //!   never takes the ingest lock, so these return while an ingest runs.
 //!
 //! Every method blocks the calling thread; the app calls them off the main
@@ -19,14 +19,14 @@ mod records;
 
 pub use records::*;
 
-use agentbar_core::archive::{self, ArchiveError};
 use agentbar_core::settings::Settings;
+use agentbar_core::sync::machine_record_name;
 use agentbar_core::{
-    ArchiveSink, DayBoundary, Engine, Env, FolderSink, GetOutcome, IngestError, MachineInfo,
-    ObjectMeta, Reader, SourceKind, Store, StoreError,
+    DayBoundary, Engine, Env, IngestError, MachineInfo, Reader, SourceKind, Store, StoreError,
+    SyncDirection,
 };
 use chrono_tz::Tz;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,13 +34,9 @@ uniffi::setup_scaffolding!("agentbar");
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 pub enum CoreError {
-    /// Another ingest or push (possibly the CLI) holds the lock; try later.
+    /// Another ingest (possibly the CLI) holds the lock; try later.
     #[error("another AgentBar process is updating the database")]
     Busy,
-    /// The archive folder's parent does not exist (iCloud Drive off, disk
-    /// not mounted).
-    #[error("archive destination {path} is unavailable")]
-    DestinationUnavailable { path: String },
     #[error("{message}")]
     Failed { message: String },
 }
@@ -64,20 +60,6 @@ impl From<IngestError> for CoreError {
     }
 }
 
-impl From<ArchiveError> for CoreError {
-    fn from(e: ArchiveError) -> CoreError {
-        match e {
-            ArchiveError::Ingest(e) => e.into(),
-            ArchiveError::Unavailable(path) => CoreError::DestinationUnavailable {
-                path: path.display().to_string(),
-            },
-            e => CoreError::Failed {
-                message: e.to_string(),
-            },
-        }
-    }
-}
-
 type Result<T, E = CoreError> = std::result::Result<T, E>;
 
 fn now_ms() -> i64 {
@@ -93,48 +75,11 @@ fn parse_tz(id: &str) -> Result<Tz> {
     })
 }
 
-/// Create `root` if needed and prove a file can be written there. The probe
-/// file has the sink's temp-file prefix, so listings ignore it.
-fn check_writable(root: &Path) -> Result<()> {
-    let unavailable = || CoreError::DestinationUnavailable {
-        path: root.display().to_string(),
-    };
-    std::fs::create_dir_all(root).map_err(|_| unavailable())?;
-    let probe = root.join(format!(".tmp-write-check-{}", std::process::id()));
-    std::fs::write(&probe, b"").map_err(|_| unavailable())?;
-    let _ = std::fs::remove_file(&probe);
-    Ok(())
-}
-
 /// `setting` key: unix ms when the user last turned `kind` on or off. A
 /// source detected after onboarding is "new" until the user
 /// switches it after it was detected.
 fn acknowledged_key(kind: SourceKind) -> String {
     format!("source.{}.acknowledged", kind.id())
-}
-
-/// "Only on this Mac": a destination that is never available.
-struct NoSink;
-
-impl ArchiveSink for NoSink {
-    fn describe(&self) -> String {
-        String::new()
-    }
-    fn available(&self) -> bool {
-        false
-    }
-    fn list(&self, _prefix: &str) -> agentbar_core::archive::Result<Vec<ObjectMeta>> {
-        Err(ArchiveError::Unavailable(PathBuf::new()))
-    }
-    fn get(&self, _key: &str, _dest: &Path) -> agentbar_core::archive::Result<GetOutcome> {
-        Err(ArchiveError::Unavailable(PathBuf::new()))
-    }
-    fn put_atomic(&self, _key: &str, _src: &Path) -> agentbar_core::archive::Result<()> {
-        Err(ArchiveError::Unavailable(PathBuf::new()))
-    }
-    fn delete(&self, _key: &str) -> agentbar_core::archive::Result<()> {
-        Err(ArchiveError::Unavailable(PathBuf::new()))
-    }
 }
 
 #[derive(uniffi::Object)]
@@ -187,27 +132,6 @@ impl AgentBarCore {
             .get_or_init(|| MachineInfo::detect(&self.app_version))
     }
 
-    fn sink(root: &str) -> FolderSink {
-        FolderSink::new(PathBuf::from(root))
-    }
-
-    fn open_sink(root: &str) -> Box<dyn ArchiveSink> {
-        Box::new(Self::sink(root))
-    }
-
-    /// Absolute paths of the files still waiting to be copied.
-    fn pending_paths(report: &archive::PendingCopyReport) -> Vec<String> {
-        report
-            .outstanding
-            .iter()
-            .flat_map(|p| {
-                p.keys
-                    .iter()
-                    .map(|k| Path::new(&p.from).join(k).to_string_lossy().into_owned())
-            })
-            .collect()
-    }
-
     fn source_statuses(&self, count_files: bool) -> Result<Vec<CoreSourceStatus>> {
         let light = self.light();
         let settings = light.store().settings()?;
@@ -249,8 +173,8 @@ impl AgentBarCore {
 #[uniffi::export]
 impl AgentBarCore {
     /// Open (creating if needed) the database at `db_path`. `time_zone` is an
-    /// IANA id (`TimeZone.current.identifier`); `app_version` goes into the
-    /// archive's `machine.json`.
+    /// IANA id (`TimeZone.current.identifier`); `app_version` goes into this
+    /// Mac's machine record.
     #[uniffi::constructor]
     pub fn open(db_path: String, time_zone: String, app_version: String) -> Result<Arc<Self>> {
         let core = AgentBarCore::open_with(
@@ -439,146 +363,116 @@ impl AgentBarCore {
         Ok(next.save(light.store())?)
     }
 
-    // ---- archive ---------------------------------------------------------
+    // ---- iCloud sync ----------------------------------------
     //
-    // `root` is the archive folder itself (`…/AgentBar`).
+    // The app runs CloudKit; these keep the bookkeeping (see
+    // `agentbar_core::sync`).
 
-    /// Archive health and the machines in the archive at `root` (`None`:
-    /// "Only on this Mac", local bookkeeping only).
-    pub fn archive_status(&self, root: Option<String>) -> Result<CoreArchiveStatus> {
-        let light = self.light();
-        let mut status: CoreArchiveStatus = match &root {
-            Some(root) => light.archive_status(&Self::sink(root))?.into(),
-            None => light.archive_status(&NoSink)?.into(),
-        };
-        let here = root.map(|r| Self::sink(&r).describe());
-        status.pending_copy = light
-            .pending_copies()?
-            .iter()
-            .filter(|p| Some(&p.from) != here.as_ref())
-            .map(|p| p.keys.len() as u64)
-            .sum();
-        Ok(status)
+    /// Sync health and the other Macs whose rollups are stored here.
+    pub fn sync_status(&self) -> Result<CoreSyncStatus> {
+        Ok(self.light().sync_status()?.into())
     }
 
-    /// Absolute paths of the files in `root` that moving away from it would
-    /// leave behind because they are iCloud placeholders (other Macs' files
-    /// only). The app asks iCloud to download them before switching. Empty
-    /// if `root` can't be listed.
-    pub fn archive_not_local_paths(&self, root: String) -> Result<Vec<String>> {
-        let sink = Self::sink(&root);
-        if !sink.root().exists() {
-            return Ok(Vec::new());
-        }
-        let keys =
-            archive::not_local_keys(&sink, self.light().store().machine_id()).unwrap_or_default();
-        Ok(keys
-            .iter()
-            .map(|k| sink.root().join(k).to_string_lossy().into_owned())
+    /// Records of this Mac to save or delete. Safe to call repeatedly: a
+    /// change stays pending until [`AgentBarCore::sync_rollup_sent`] or
+    /// [`AgentBarCore::sync_rollup_deleted`].
+    pub fn sync_pending(&self) -> Result<Vec<CorePendingRollup>> {
+        let light = self.light();
+        Ok(light
+            .store()
+            .rollup_pending()?
+            .into_iter()
+            .map(Into::into)
             .collect())
     }
 
-    /// What `root` holds, without writing anything.
-    pub fn archive_probe(&self, root: String) -> Result<CoreArchiveProbe> {
-        Ok(self.light().archive_probe(&Self::sink(&root))?.into())
-    }
-
-    /// Back up this Mac's changed months to `root`. With `wait == false`,
-    /// returns [`CoreError::Busy`] instead of waiting for another process's
-    /// ingest.
-    pub fn archive_push(&self, root: String, wait: bool) -> Result<CorePushReport> {
-        let writer = self.writer();
-        let sink = Self::sink(&root);
-        let info = self.machine_info();
-        let report = if wait {
-            writer.archive_push(&sink, info)?
-        } else {
-            writer.try_archive_push(&sink, info)?
-        };
-        Ok(report.into())
-    }
-
-    /// The stored archive destination (the app's own encoding), `None` if
-    /// never chosen.
-    pub fn archive_destination(&self) -> Result<Option<String>> {
-        Ok(self.reader.setting(archive::keys::DESTINATION)?)
-    }
-
-    /// Switch the archive to `destination` (stored as given) whose folder is
-    /// `to_root` (`None`: no archive). The existing files of
-    /// `from_root` are copied first (other Macs' snapshots; this Mac's are
-    /// rewritten from the database), then the setting switches and this
-    /// Mac's history is pushed. Files of `from_root` that are still iCloud
-    /// placeholders are remembered and copied by a later
-    /// [`AgentBarCore::archive_pull`] once downloaded; nothing is ever
-    /// removed from `from_root`. A `to_root` that can't be written fails
-    /// with [`CoreError::DestinationUnavailable`] and changes nothing.
-    pub fn set_archive_destination(
-        &self,
-        destination: String,
-        from_root: Option<String>,
-        to_root: Option<String>,
-    ) -> Result<CoreSwitchReport> {
-        let writer = self.writer();
-        let mut report = CoreSwitchReport {
-            copied: 0,
-            already_there: 0,
-            not_local: 0,
-            not_local_paths: Vec::new(),
-            push: None,
-        };
-        let Some(to_root) = to_root else {
-            writer
-                .store()
-                .set_setting(archive::keys::DESTINATION, &destination)?;
-            return Ok(report);
-        };
-        check_writable(Path::new(&to_root))?;
-        let to = Self::sink(&to_root);
-        if let Some(from_root) = from_root.filter(|f| *f != to_root) {
-            let from = Self::sink(&from_root);
-            // An unreachable old destination has nothing to copy.
-            if from.root().exists() {
-                let copy = archive::copy_archive(&from, &to, writer.store().machine_id())?;
-                report.copied = copy.copied;
-                report.already_there = copy.already_there;
-                writer.add_pending_copy(&from.describe(), &copy.not_local)?;
-            }
-        }
-        // Also what earlier switches left behind (and is downloaded by now).
-        let pending = writer.copy_pending(&to, &Self::open_sink)?;
-        report.copied += pending.copied;
-        report.not_local = pending.outstanding_files();
-        report.not_local_paths = Self::pending_paths(&pending);
-        writer.store().mark_owned_months_dirty()?;
-        writer
+    /// Current values of this Mac's records `names` (empty groups left out).
+    pub fn sync_local_rollups(&self, names: Vec<String>) -> Result<Vec<CoreLocalRollup>> {
+        let light = self.light();
+        Ok(light
             .store()
-            .set_setting(archive::keys::DESTINATION, &destination)?;
-        if !writer.store().dirty_months()?.is_empty() {
-            report.push = Some(writer.archive_push(&to, self.machine_info())?.into());
-        }
-        Ok(report)
+            .local_rollups(&names)?
+            .into_iter()
+            .map(Into::into)
+            .collect())
     }
 
-    /// Import other Macs' snapshots from `root` (the restore, on an empty
-    /// database).
-    ///
-    /// First copies files that earlier destination changes left behind as
-    /// iCloud placeholders, if they have been downloaded since, so the pull
-    /// imports them too.
-    pub fn archive_pull(&self, root: String) -> Result<CorePullReport> {
-        let sink = Self::sink(&root);
-        let writer = self.writer();
-        let pending = if sink.available() {
-            writer.copy_pending(&sink, &Self::open_sink)?
+    /// The server saved record `name` (built at `seq`).
+    pub fn sync_rollup_sent(&self, name: String, seq: i64) -> Result<()> {
+        Ok(self.light().store().rollup_sent(&name, seq)?)
+    }
+
+    /// The server deleted record `name` (or never had it); `seq` from
+    /// [`AgentBarCore::sync_pending`].
+    pub fn sync_rollup_deleted(&self, name: String, seq: i64) -> Result<()> {
+        Ok(self.light().store().rollup_deleted(&name, seq)?)
+    }
+
+    /// The CloudKit change token the last download ended at (`None`: download
+    /// everything).
+    pub fn sync_change_token(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self.light().store().sync_change_token()?)
+    }
+
+    /// This Mac's machine record: its id, name, model and app version.
+    pub fn sync_this_machine(&self) -> CoreMachineInfo {
+        let info = self.machine_info();
+        CoreMachineInfo {
+            machine_id: self.light().store().machine_id().to_string(),
+            name: info.name.clone(),
+            hardware_model: info.hardware_model.clone(),
+            app_version: info.app_version.clone(),
+            updated_ms: now_ms(),
+        }
+    }
+
+    /// The record name of a machine's machine record.
+    pub fn sync_machine_record_name(&self, machine_id: String) -> String {
+        machine_record_name(&machine_id)
+    }
+
+    /// Store one page of a download: other Macs' rollups and descriptions,
+    /// deleted records (`machine-<id>` deletes a description) and the change
+    /// token the page ends at, all in one transaction. This Mac's own records
+    /// are ignored. Returns the rollups stored or removed.
+    pub fn sync_apply_remote(
+        &self,
+        rollups: Vec<CoreRollup>,
+        machines: Vec<CoreMachineInfo>,
+        deleted: Vec<String>,
+        token: Option<Vec<u8>>,
+    ) -> Result<u64> {
+        let rollups: Vec<_> = rollups.into_iter().map(Into::into).collect();
+        let machines: Vec<_> = machines.into_iter().map(Into::into).collect();
+        Ok(self
+            .writer()
+            .store()
+            .apply_remote(&rollups, &machines, &deleted, token.as_deref())?)
+    }
+
+    /// Forget everything downloaded (signed out, account switched, zone
+    /// deleted), including the change token. Returns the rollups removed.
+    pub fn sync_clear_remote(&self) -> Result<u64> {
+        Ok(self.writer().store().clear_remote()?)
+    }
+
+    /// Mark all of this Mac's history for upload again (a new account or a
+    /// recreated zone).
+    pub fn sync_reset(&self) -> Result<u64> {
+        Ok(self.light().store().reset_sync()?)
+    }
+
+    /// Record the outcome of an upload (`send == true`) or download; `error`
+    /// `None` is a success.
+    pub fn sync_record_result(&self, send: bool, error: Option<String>) -> Result<()> {
+        let direction = if send {
+            SyncDirection::Send
         } else {
-            Default::default()
+            SyncDirection::Fetch
         };
-        let report = writer.archive_pull(&sink)?;
-        let mut out = CorePullReport::new(report, sink.root());
-        out.pending_copied = pending.copied;
-        out.pending_copy_paths = Self::pending_paths(&pending);
-        Ok(out)
+        Ok(self
+            .light()
+            .record_sync_result(direction, error.as_deref())?)
     }
 }
 

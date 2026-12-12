@@ -7,6 +7,10 @@
 //! - [`Queries::totals`], [`Queries::project_totals`], [`Queries::model_totals`]:
 //!   plain `GROUP BY`s over a UTC range.
 //!
+//! Every query adds other machines' hourly rollups (`remote_rollup`, see
+//! [`crate::sync`]) to the local events. An hour is a multiple of a bucket,
+//! so rollups fold into buckets exactly.
+//!
 //! Sums use `TOTAL()` (floating point), which cannot overflow, so no stored
 //! value can make a query fail.
 
@@ -51,6 +55,17 @@ const AMOUNT_COLUMNS: &str = "TOTAL(input), TOTAL(output), TOTAL(reasoning), TOT
      TOTAL(cache_write_5m), TOTAL(cache_write_1h), TOTAL(cost_usd), \
      TOTAL(CASE WHEN cost_usd IS NULL THEN input + output + reasoning + cache_read \
         + cache_write_5m + cache_write_1h END), COUNT(*)";
+
+/// [`AMOUNT_COLUMNS`] for `remote_rollup`, whose rows are already sums.
+const REMOTE_AMOUNT_COLUMNS: &str = "TOTAL(input), TOTAL(output), TOTAL(reasoning), \
+     TOTAL(cache_read), TOTAL(cache_write_5m), TOTAL(cache_write_1h), TOTAL(cost_usd), \
+     TOTAL(unpriced_tokens), CAST(TOTAL(events) AS INTEGER)";
+
+/// The tables every query reads: local events, then other machines' rollups.
+const TABLES: [(&str, &str); 2] = [
+    ("usage_event", AMOUNT_COLUMNS),
+    ("remote_rollup", REMOTE_AMOUNT_COLUMNS),
+];
 
 fn count(x: f64) -> u64 {
     // `as` saturates (and maps NaN to 0).
@@ -138,23 +153,27 @@ pub(super) fn event_count(conn: &Connection, source: Option<SourceKind>) -> Resu
 pub(super) fn ts_bounds(conn: &Connection, sources: &[SourceKind]) -> Result<Option<(i64, i64)>> {
     // One indexed MIN/MAX lookup per source (an IN list defeats the
     // min/max optimization).
-    let mut stmt = conn.prepare_cached(
-        "SELECT (SELECT MIN(ts_utc) FROM usage_event WHERE source_id = ?1),
-                (SELECT MAX(ts_utc) FROM usage_event WHERE source_id = ?1)",
-    )?;
     let mut out: Option<(i64, i64)> = None;
-    for k in sources {
-        let (lo, hi): (Option<i64>, Option<i64>) =
-            stmt.query_row([k.id()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        if let Some((lo, hi)) = lo.zip(hi) {
-            out = Some(out.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+    for (table, _) in TABLES {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT (SELECT MIN(ts_utc) FROM {table} WHERE source_id = ?1),
+                    (SELECT MAX(ts_utc) FROM {table} WHERE source_id = ?1)"
+        ))?;
+        for k in sources {
+            let (lo, hi): (Option<i64>, Option<i64>) =
+                stmt.query_row([k.id()], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            if let Some((lo, hi)) = lo.zip(hi) {
+                out = Some(out.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+            }
         }
     }
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn range_query<T>(
     conn: &Connection,
+    table: &str,
     sources: &[SourceKind],
     start_ms: i64,
     end_ms: i64,
@@ -167,7 +186,7 @@ fn range_query<T>(
     }
     let (ph, mut values) = source_params(sources);
     let sql = format!(
-        "SELECT {select} FROM usage_event
+        "SELECT {select} FROM {table}
          WHERE source_id IN ({ph}) AND ts_utc >= ? AND ts_utc < ? {group_by}"
     );
     values.push(Value::Integer(start_ms));
@@ -190,23 +209,28 @@ pub(super) fn buckets(
     // One query per source: grouping on the bucket alone is markedly cheaper
     // than on (source, bucket), and each query is a single index range scan
     // (`usage_event_source_ts` covers every column read here).
+    // Other machines' rollups come as extra buckets: the aggregation layer
+    // sums buckets by day, so a bucket may appear more than once.
     let mut out = Vec::new();
-    for &source in sources {
-        out.extend(range_query(
-            conn,
-            &[source],
-            start_ms,
-            end_ms,
-            &format!("ts_utc / {BUCKET_MS} AS b, {AMOUNT_COLUMNS}"),
-            "GROUP BY b",
-            |r| {
-                Ok(Some(Bucket {
-                    source,
-                    start_ms: r.get::<_, i64>(0)? * BUCKET_MS,
-                    amount: amount_at(r, 1)?,
-                }))
-            },
-        )?);
+    for (table, amount) in TABLES {
+        for &source in sources {
+            out.extend(range_query(
+                conn,
+                table,
+                &[source],
+                start_ms,
+                end_ms,
+                &format!("ts_utc / {BUCKET_MS} AS b, {amount}"),
+                "GROUP BY b",
+                |r| {
+                    Ok(Some(Bucket {
+                        source,
+                        start_ms: r.get::<_, i64>(0)? * BUCKET_MS,
+                        amount: amount_at(r, 1)?,
+                    }))
+                },
+            )?);
+        }
     }
     Ok(out)
 }
@@ -217,13 +241,17 @@ pub(super) fn totals(
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Amount> {
-    Ok(
-        range_query(conn, sources, start_ms, end_ms, AMOUNT_COLUMNS, "", |r| {
+    let mut total = Amount::default();
+    for (table, amount) in TABLES {
+        if let Some(a) = range_query(conn, table, sources, start_ms, end_ms, amount, "", |r| {
             amount_at(r, 0).map(Some)
         })?
         .pop()
-        .unwrap_or_default(),
-    )
+        {
+            add_amount(&mut total, &a);
+        }
+    }
+    Ok(total)
 }
 
 pub(super) fn project_totals(
@@ -235,33 +263,47 @@ pub(super) fn project_totals(
     // Per source (session ids are only unique within a source, and a plain
     // `COUNT(DISTINCT session_id)` is much cheaper than distinct pairs), then
     // combined per project.
+    // Rollups have no sessions: only local events count them.
     let mut by: std::collections::BTreeMap<Option<String>, ProjectTotal> = Default::default();
-    for &source in sources {
-        let rows = range_query(
-            conn,
-            &[source],
-            start_ms,
-            end_ms,
-            &format!("project, COUNT(DISTINCT session_id), MAX(ts_utc), {AMOUNT_COLUMNS}"),
-            "GROUP BY project",
-            |r| {
-                Ok(Some(ProjectTotal {
-                    project: r.get(0)?,
-                    sessions: from_db(r.get(1)?),
-                    last_ms: r.get(2)?,
-                    amount: amount_at(r, 3)?,
-                }))
-            },
-        )?;
-        for t in rows {
-            match by.get_mut(&t.project) {
-                None => {
-                    by.insert(t.project.clone(), t);
-                }
-                Some(acc) => {
-                    acc.sessions = acc.sessions.saturating_add(t.sessions);
-                    acc.last_ms = acc.last_ms.max(t.last_ms);
-                    add_amount(&mut acc.amount, &t.amount);
+    let selects = [
+        (
+            "usage_event",
+            format!("project, COUNT(DISTINCT session_id), MAX(ts_utc), {AMOUNT_COLUMNS}"),
+        ),
+        (
+            "remote_rollup",
+            format!("project, 0, MAX(ts_utc), {REMOTE_AMOUNT_COLUMNS}"),
+        ),
+    ];
+    for (table, select) in &selects {
+        for &source in sources {
+            let rows = range_query(
+                conn,
+                table,
+                &[source],
+                start_ms,
+                end_ms,
+                select,
+                "GROUP BY project",
+                |r| {
+                    Ok(Some(ProjectTotal {
+                        project: r.get(0)?,
+                        sessions: from_db(r.get(1)?),
+                        last_ms: r.get(2)?,
+                        amount: amount_at(r, 3)?,
+                    }))
+                },
+            )?;
+            for t in rows {
+                match by.get_mut(&t.project) {
+                    None => {
+                        by.insert(t.project.clone(), t);
+                    }
+                    Some(acc) => {
+                        acc.sessions = acc.sessions.saturating_add(t.sessions);
+                        acc.last_ms = acc.last_ms.max(t.last_ms);
+                        add_amount(&mut acc.amount, &t.amount);
+                    }
                 }
             }
         }
@@ -275,24 +317,39 @@ pub(super) fn model_totals(
     start_ms: i64,
     end_ms: i64,
 ) -> Result<Vec<ModelTotal>> {
-    range_query(
-        conn,
-        sources,
-        start_ms,
-        end_ms,
-        &format!("source_id, model, {AMOUNT_COLUMNS}"),
-        "GROUP BY source_id, model",
-        |r| {
-            let Some(source) = source_of(r, 0)? else {
-                return Ok(None);
-            };
-            Ok(Some(ModelTotal {
-                source,
-                model: r.get(1)?,
-                amount: amount_at(r, 2)?,
-            }))
-        },
-    )
+    let mut by: std::collections::BTreeMap<(SourceKind, String), Amount> = Default::default();
+    for (table, amount) in TABLES {
+        let rows = range_query(
+            conn,
+            table,
+            sources,
+            start_ms,
+            end_ms,
+            &format!("source_id, model, {amount}"),
+            "GROUP BY source_id, model",
+            |r| {
+                let Some(source) = source_of(r, 0)? else {
+                    return Ok(None);
+                };
+                Ok(Some(ModelTotal {
+                    source,
+                    model: r.get(1)?,
+                    amount: amount_at(r, 2)?,
+                }))
+            },
+        )?;
+        for t in rows {
+            add_amount(by.entry((t.source, t.model)).or_default(), &t.amount);
+        }
+    }
+    Ok(by
+        .into_iter()
+        .map(|((source, model), amount)| ModelTotal {
+            source,
+            model,
+            amount,
+        })
+        .collect())
 }
 
 pub mod sealed {

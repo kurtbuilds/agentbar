@@ -33,16 +33,4 @@ import Testing
         #expect(try !core.ingest().ran)
         #expect(throws: CoreError.self) { try core.setTimeZone(timeZone: "Not/AZone") }
     }
-
-    @Test func unreachableArchiveMapsToCoreError() throws {
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let core = try open(timeZone: "UTC")
-        let missing = dir.appending(path: "missing/AgentBar").path
-        do {
-            _ = try core.archivePush(root: missing, wait: true)
-            Issue.record("push to a missing folder succeeded")
-        } catch CoreError.DestinationUnavailable {
-        }
-        #expect(try !core.archiveProbe(root: missing).available)
-    }
 }
