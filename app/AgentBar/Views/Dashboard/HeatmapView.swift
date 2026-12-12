@@ -141,6 +141,7 @@ private struct HeatmapHoverLayer: View {
     let width: CGFloat
 
     @State private var hovered: HeatmapLayout.Cell?
+    @State private var popoverSize: CGSize = .zero
 
     var body: some View {
         Color.clear
@@ -154,6 +155,9 @@ private struct HeatmapHoverLayer: View {
                     hovered = nil
                 }
             }
+            // Ring and bubble each get their own overlay and are placed by explicit offsets: in a
+            // shared overlay the bubble's alignment guides moved the stack, dragging the ring off
+            // its cell, and the guides themselves left the bubble pinned top-left.
             .overlay(alignment: .topLeading) {
                 if let hovered {
                     let rect = metrics.rect(col: hovered.col, row: hovered.row)
@@ -162,14 +166,17 @@ private struct HeatmapHoverLayer: View {
                         .frame(width: rect.width + 2, height: rect.height + 2)
                         .offset(x: rect.minX - 1, y: rect.minY - 1)
                         .allowsHitTesting(false)
+                }
+            }
+            .overlay(alignment: .topLeading) {
+                if let hovered {
+                    let rect = metrics.rect(col: hovered.col, row: hovered.row)
                     HeatmapPopover(cell: hovered.data)
                         .fixedSize()
-                        .alignmentGuide(.leading) { d in
-                            // Center over the cell, clamped to the grid.
-                            let x = rect.midX - d.width / 2
-                            return -min(max(0, x), max(0, width - d.width))
-                        }
-                        .alignmentGuide(.top) { d in -(rect.minY - d.height - 6) }
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { popoverSize = $0 }
+                        // Centered over the cell, clamped to the grid, just above it.
+                        .offset(x: min(max(0, rect.midX - popoverSize.width / 2), max(0, width - popoverSize.width)),
+                                y: rect.minY - popoverSize.height - 6)
                         .allowsHitTesting(false)
                 }
             }
