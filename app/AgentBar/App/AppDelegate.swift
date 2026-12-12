@@ -258,8 +258,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(statusItemClicked(_:))
-        // Act on mouse-down like system status items: the menu opens as the button is pressed.
-        button.sendAction(on: [.leftMouseDown, .rightMouseDown])
+        // Right click opens the menu on mouse-down, like system status items. Left click opens
+        // the window on mouse-up: on mouse-down the menu bar is still tracking the click, and
+        // macOS can drop the activation, leaving the window behind the frontmost app.
+        button.sendAction(on: [.leftMouseUp, .rightMouseDown])
         button.toolTip = "AgentBar"
     }
 
@@ -415,11 +417,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Shows `window` in front of other apps and makes it key.
     ///
-    /// - Switching from `.accessory` to `.regular` takes effect asynchronously, and a status
-    ///   item's action fires on mouse-down while the menu bar is still tracking, so an
+    /// - Switching from `.accessory` to `.regular` takes effect asynchronously, so an
     ///   activation requested right then can be dropped and the window opens behind the
     ///   frontmost app. Order it front regardless, and activate again on the next turn of the
-    ///   run loop once the policy change and the click have settled.
+    ///   run loop once the policy change has settled. (The status item's left click fires on
+    ///   mouse-up for the same reason; see `setUpStatusItem`.)
     private func present(_ window: NSWindow) {
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized { window.deminiaturize(nil) }
