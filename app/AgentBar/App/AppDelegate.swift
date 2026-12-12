@@ -282,15 +282,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.setAccessibilityLabel("AgentBar: " + tooltip)
     }
 
+    /// Any click (left, right or Control-click) opens the menu, like other menu bar apps.
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
-        let event = NSApp.currentEvent
-        let isRightClick = event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true
-        if isRightClick {
-            let menu = statusMenu()
-            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
-        } else {
-            showMainWindow(nil)
-        }
+        let menu = statusMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     private func statusMenu() -> NSMenu {
@@ -305,7 +300,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(withTitle: "Check for Updates…", action: #selector(AppUpdater.checkForUpdates(_:)), keyEquivalent: "").target = updater
         }
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Quit AgentBar", action: #selector(quit(_:)), keyEquivalent: "q").target = self
+        // No ⌘Q shown here: ⌘Q only closes the windows (closeToMenuBar).
+        menu.addItem(withTitle: "Quit AgentBar", action: #selector(quit(_:)), keyEquivalent: "").target = self
         return menu
     }
 
@@ -324,7 +320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         present(window)
     }
 
-    /// Quit AgentBar (the menu items and `SIGTERM`).
+    /// Quit AgentBar (the status item menu's Quit and `SIGTERM`).
     ///
     /// - AppKit refuses `terminate(_:)` while a window has a sheet attached, so the onboarding
     ///   sheet would make the app unquittable: end any sheet first.
@@ -338,6 +334,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let sheet = window.attachedSheet { window.endSheet(sheet) }
         }
         RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+    }
+
+    /// ⌘Q: close every AgentBar window. The last one closing drops the app back to the menu
+    /// bar (`windowWillClose`); it keeps running. Quit from the status item's menu really quits.
+    @objc func closeToMenuBar(_ sender: Any?) {
+        for window in [mainWindow, settingsWindow, galleryWindow].compactMap({ $0 })
+        where window.isVisible || window.isMiniaturized {
+            window.close()
+        }
     }
 
     @objc func refreshNow(_ sender: Any?) {

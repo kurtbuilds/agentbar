@@ -18,7 +18,9 @@ enum MainMenu {
         let hideOthers = app.addItem(withTitle: "Hide Others", action: #selector(NSApplication.hideOtherApplications(_:)), keyEquivalent: "h")
         hideOthers.keyEquivalentModifierMask = [.command, .option]
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit AgentBar", action: #selector(AppDelegate.quit(_:)), keyEquivalent: "q").target = target
+        // ⌘Q closes the windows and leaves AgentBar running in the menu bar; the status
+        // item's menu has the real Quit.
+        app.addItem(withTitle: "Close to Menu Bar", action: #selector(AppDelegate.closeToMenuBar(_:)), keyEquivalent: "q").target = target
         main.addItem(submenu(app))
 
         let file = NSMenu(title: "File")
