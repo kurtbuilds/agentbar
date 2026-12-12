@@ -237,8 +237,10 @@ struct SourceIcon: View {
     var enabled = true
 
     var body: some View {
-        Image(systemName: source.symbol)
-            .font(.system(size: 13, weight: .semibold))
+        source.brandImage
+            .resizable()
+            .scaledToFit()
+            .frame(width: 14, height: 14)
             .foregroundStyle(.white)
             .frame(width: 24, height: 24)
             .background(enabled ? source.color : Color.secondary.opacity(0.5), in: .rect(cornerRadius: 6))

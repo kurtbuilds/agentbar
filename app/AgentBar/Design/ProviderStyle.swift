@@ -17,12 +17,15 @@ extension SourceID {
         }
     }
 
-    /// SF Symbol used in the sidebar, settings and onboarding.
-    var symbol: String {
+    /// Brand mark used in the sidebar, settings and onboarding: a monochrome
+    /// template SVG in Assets.xcassets (from Simple Icons), tinted by the caller.
+    var brandImage: Image { Image(brandAssetName) }
+
+    var brandAssetName: String {
         switch self {
-        case .claude: "sparkle"
-        case .codex: "terminal"
-        case .antigravity: "atom"
+        case .claude: "Brand-claude"
+        case .codex: "Brand-codex"  // OpenAI mark
+        case .antigravity: "Brand-gemini"  // reads ~/.gemini
         }
     }
 }
