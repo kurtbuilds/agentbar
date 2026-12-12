@@ -19,6 +19,7 @@ pub mod sources;
 pub mod store;
 pub mod sync;
 pub mod time;
+pub mod tokscale;
 
 pub use ingest::{
     DetectedSource, Engine, IngestError, IngestIssue, IngestIssueKind, IngestReport,

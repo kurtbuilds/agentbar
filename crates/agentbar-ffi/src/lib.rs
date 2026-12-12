@@ -21,9 +21,10 @@ pub use records::*;
 
 use agentbar_core::settings::Settings;
 use agentbar_core::sync::machine_record_name;
+use agentbar_core::tokscale;
 use agentbar_core::{
-    DayBoundary, Engine, Env, IngestError, MachineInfo, Reader, SourceKind, Store, StoreError,
-    SyncDirection,
+    DayBoundary, Engine, Env, IngestError, MachineInfo, Queries, Reader, SourceKind, Store,
+    StoreError, SyncDirection,
 };
 use chrono_tz::Tz;
 use std::path::Path;
@@ -338,6 +339,7 @@ impl AgentBarCore {
             price_refresh_enabled: s.price_refresh_enabled,
             last_price_refresh_ms: s.last_price_refresh_ms,
             show_unpriced_warnings: s.show_unpriced_warnings,
+            tokscale_submit_enabled: s.tokscale_submit_enabled,
         })
     }
 
@@ -359,8 +361,78 @@ impl AgentBarCore {
             price_refresh_enabled: settings.price_refresh_enabled,
             last_price_refresh_ms: current.last_price_refresh_ms,
             show_unpriced_warnings: settings.show_unpriced_warnings,
+            tokscale_submit_enabled: settings.tokscale_submit_enabled,
         };
         Ok(next.save(light.store())?)
+    }
+
+    // ---- tokscale --------------------------------------------
+    //
+    // The app sends; these build the request from `tokscale login`'s token
+    // and this Mac's usage, and keep the outcome (see
+    // `agentbar_core::tokscale`).
+
+    /// The submission to send now, or `None` when `tokscale login` has not
+    /// saved a token on this Mac. Days run midnight to midnight in the
+    /// core's time zone; only enabled sources and this Mac's events count.
+    pub fn tokscale_submission(&self) -> Result<Option<CoreTokscaleSubmission>> {
+        let (home, machine_id) = {
+            let light = self.light();
+            (
+                light.env().home.clone(),
+                light.store().machine_id().to_string(),
+            )
+        };
+        let Some(creds) = tokscale::read_credentials(&home) else {
+            return Ok(None);
+        };
+        let device = tokscale::device(&home, &machine_id);
+        let tz = *self.tz.read().unwrap_or_else(|e| e.into_inner());
+        let sources = self.reader.enabled_sources()?;
+        let payload = tokscale::payload(
+            &self.reader,
+            &sources,
+            tz,
+            now_ms(),
+            &tokscale::version_label(&self.app_version),
+            Some(device.clone()),
+        )?;
+        let body = serde_json::to_string(&payload).map_err(|e| CoreError::Failed {
+            message: e.to_string(),
+        })?;
+        Ok(Some(CoreTokscaleSubmission {
+            url: tokscale::submit_url(tokscale::DEFAULT_API_URL),
+            token: creds.token,
+            username: creds.username,
+            device_id: device.id,
+            body,
+            days: payload.summary.total_days,
+            total_tokens: payload.summary.total_tokens,
+            total_cost: payload.summary.total_cost,
+        }))
+    }
+
+    pub fn tokscale_status(&self) -> Result<CoreTokscaleStatus> {
+        let light = self.light();
+        let creds = tokscale::read_credentials(&light.env().home);
+        let s = tokscale::status(light.store())?;
+        Ok(CoreTokscaleStatus {
+            signed_in: creds.is_some(),
+            username: creds.and_then(|c| c.username),
+            last_attempt_ms: s.last_attempt_ms,
+            last_success_ms: s.last_success_ms,
+            last_error: s.last_error,
+        })
+    }
+
+    /// Record a submission attempt that just finished; `error` `None` is a
+    /// success.
+    pub fn tokscale_record_result(&self, error: Option<String>) -> Result<()> {
+        Ok(tokscale::record_result(
+            self.light().store(),
+            now_ms(),
+            error.as_deref(),
+        )?)
     }
 
     // ---- iCloud sync ----------------------------------------

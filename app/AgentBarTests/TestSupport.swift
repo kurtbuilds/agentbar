@@ -124,6 +124,9 @@ actor ScriptedProvider: UsageProvider {
     private(set) var calls: [String] = []
 
     func syncStatus() async throws -> SyncStatus { try await base.syncStatus() }
+    func tokscaleSubmission() async throws -> TokscaleSubmission? { try await base.tokscaleSubmission() }
+    func tokscaleStatus() async throws -> TokscaleStatus { try await base.tokscaleStatus() }
+    func recordTokscaleResult(error: String?) async throws { try await base.recordTokscaleResult(error: error) }
 }
 
 @MainActor

@@ -168,6 +168,13 @@ final class AppModel {
     /// `SyncNotice.id`s the user dismissed. Persisted; pruned once their condition ends.
     private(set) var dismissedNotices: Set<String>
 
+    // MARK: tokscale state
+
+    /// tokscale sign-in and the last submission's outcome.
+    private(set) var tokscale = TokscaleStatus()
+    /// A submission is in flight.
+    private(set) var isSubmittingToTokscale = false
+
     enum Keys {
         static let unit = "displayUnit"
         static let range = "usageRange"
@@ -580,6 +587,69 @@ final class AppModel {
         let (data, response) = try await URLSession.shared.data(for: request)
         guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
         return data
+    }
+
+    // MARK: - tokscale
+
+    /// How often the background submission runs while it is on.
+    static let tokscaleSubmitInterval: TimeInterval = 3600
+
+    func loadTokscaleStatus() async {
+        if let status = try? await provider.tokscaleStatus() { tokscale = status }
+    }
+
+    /// Whether the background submission is due: on, signed in to tokscale, past onboarding, and
+    /// the last attempt (successful or not) at least `tokscaleSubmitInterval` ago.
+    func tokscaleSubmitDue(now: Date = Date()) -> Bool {
+        guard settings.tokscaleSubmitEnabled, tokscale.signedIn, !showOnboarding else { return false }
+        guard let last = tokscale.lastAttempt else { return true }
+        return now.timeIntervalSince(last) >= Self.tokscaleSubmitInterval
+    }
+
+    /// Submits if due (see `tokscaleSubmitDue`). Failures go to `tokscale.lastError`, never to
+    /// `lastError`: a background upload shouldn't raise an alert.
+    ///
+    /// - Returns: whether a submission was accepted.
+    @discardableResult
+    func submitToTokscaleIfDue(now: Date = Date(), post: @escaping TokscalePost = TokscaleAPI.post) async -> Bool {
+        await loadTokscaleStatus()
+        guard tokscaleSubmitDue(now: now) else { return false }
+        return await submitToTokscale(post: post)
+    }
+
+    /// Submits now (Settings' "Submit Now", or when due), whether or not the background
+    /// submission is on. Does nothing while another submission runs or when not signed in.
+    ///
+    /// - Returns: whether the submission was accepted.
+    @discardableResult
+    func submitToTokscale(post: @escaping TokscalePost = TokscaleAPI.post) async -> Bool {
+        guard !isSubmittingToTokscale, !showOnboarding else { return false }
+        isSubmittingToTokscale = true
+        defer { isSubmittingToTokscale = false }
+        let provider = self.provider
+        let submission: TokscaleSubmission?
+        do {
+            submission = try await provider.tokscaleSubmission()
+        } catch {
+            try? await provider.recordTokscaleResult(error: error.localizedDescription)
+            await loadTokscaleStatus()
+            return false
+        }
+        guard let submission else {
+            // Signed out since the status loaded; nothing was attempted.
+            await loadTokscaleStatus()
+            return false
+        }
+        let failure: String?
+        do {
+            let (body, response) = try await post(TokscaleAPI.request(submission))
+            failure = TokscaleAPI.failure(response: response, body: body)
+        } catch {
+            failure = error.localizedDescription
+        }
+        try? await provider.recordTokscaleResult(error: failure)
+        await loadTokscaleStatus()
+        return failure == nil
     }
 
     func clearError() { lastError = nil }

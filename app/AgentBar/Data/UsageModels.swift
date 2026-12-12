@@ -249,6 +249,8 @@ struct AppSettings: Hashable, Sendable {
     var priceRefreshEnabled: Bool = true
     var lastPriceRefresh: Date?
     var showUnpricedWarnings: Bool = true
+    /// Submit this Mac's usage to tokscale in the background. Off by default.
+    var tokscaleSubmitEnabled: Bool = false
 }
 
 struct RefreshReport: Hashable, Sendable {

@@ -338,6 +338,34 @@ pub struct CoreSettings {
     /// Read-only: ignored by `set_settings`.
     pub last_price_refresh_ms: Option<i64>,
     pub show_unpriced_warnings: bool,
+    /// Submit this Mac's usage to tokscale in the background.
+    pub tokscale_submit_enabled: bool,
+}
+
+/// A ready-to-send tokscale submission: `POST url` with
+/// `Authorization: Bearer token` and `body` as JSON.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CoreTokscaleSubmission {
+    pub url: String,
+    pub token: String,
+    pub username: Option<String>,
+    pub device_id: String,
+    pub body: String,
+    pub days: u64,
+    pub total_tokens: u64,
+    pub total_cost: f64,
+}
+
+/// tokscale sign-in and the outcome of past submissions.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CoreTokscaleStatus {
+    /// `tokscale login` has saved a token on this Mac.
+    pub signed_in: bool,
+    pub username: Option<String>,
+    pub last_attempt_ms: Option<i64>,
+    pub last_success_ms: Option<i64>,
+    /// The last attempt's error; `None` after a success.
+    pub last_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]

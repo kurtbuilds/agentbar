@@ -156,6 +156,21 @@ final class RustUsageProvider: UsageProvider, SyncStore {
         return try await write { try $0.refreshPrices(modelsDevJson: text) }.changed
     }
 
+    // MARK: tokscale
+
+    @concurrent func tokscaleSubmission() async throws -> TokscaleSubmission? {
+        // Reads the whole local history; off the writer so an ingest never waits on it.
+        try await read { try $0.tokscaleSubmission() }.flatMap(TokscaleSubmission.init)
+    }
+
+    @concurrent func tokscaleStatus() async throws -> TokscaleStatus {
+        TokscaleStatus(try await read { try $0.tokscaleStatus() })
+    }
+
+    @concurrent func recordTokscaleResult(error: String?) async throws {
+        try await read { try $0.tokscaleRecordResult(error: error) }
+    }
+
     // MARK: iCloud sync
 
     @concurrent func syncStatus() async throws -> SyncStatus {
@@ -326,7 +341,25 @@ extension AppSettings {
         self.init(
             rolloverHour: Int(s.rolloverHour), onboardingCompleted: s.onboardingCompleted,
             priceRefreshEnabled: s.priceRefreshEnabled, lastPriceRefresh: s.lastPriceRefreshMs.map(Date.init(ms:)),
-            showUnpricedWarnings: s.showUnpricedWarnings)
+            showUnpricedWarnings: s.showUnpricedWarnings, tokscaleSubmitEnabled: s.tokscaleSubmitEnabled)
+    }
+}
+
+extension TokscaleSubmission {
+    /// `nil` if the core's URL doesn't parse.
+    init?(_ s: CoreTokscaleSubmission) {
+        guard let url = URL(string: s.url) else { return nil }
+        self.init(
+            url: url, token: s.token, username: s.username, deviceID: s.deviceId, body: Data(s.body.utf8),
+            days: Int(s.days), totalTokens: Int(clamping: s.totalTokens), totalCost: s.totalCost)
+    }
+}
+
+extension TokscaleStatus {
+    init(_ s: CoreTokscaleStatus) {
+        self.init(
+            signedIn: s.signedIn, username: s.username, lastAttempt: s.lastAttemptMs.map(Date.init(ms:)),
+            lastSuccess: s.lastSuccessMs.map(Date.init(ms:)), lastError: s.lastError)
     }
 }
 
@@ -335,7 +368,7 @@ extension CoreSettings {
         self.init(
             rolloverHour: UInt8(clamping: min(max(s.rolloverHour, 0), 23)), onboardingCompleted: s.onboardingCompleted,
             priceRefreshEnabled: s.priceRefreshEnabled, lastPriceRefreshMs: nil,
-            showUnpricedWarnings: s.showUnpricedWarnings)
+            showUnpricedWarnings: s.showUnpricedWarnings, tokscaleSubmitEnabled: s.tokscaleSubmitEnabled)
     }
 }
 

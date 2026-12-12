@@ -22,6 +22,7 @@ bindgen = ["uniffi/cli"]
 agentbar-core.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
+serde_json.workspace = true
 thiserror.workspace = true
 uniffi = "0.33"
 

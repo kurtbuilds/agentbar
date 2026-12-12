@@ -38,7 +38,7 @@ use std::time::Duration;
 pub use cursor::FileCursor;
 pub use merge::merge_tokens;
 pub use migrations::SCHEMA_VERSION;
-pub use queries::{BUCKET_MS, Bucket, ModelTotal, ProjectTotal, Queries};
+pub use queries::{BUCKET_MS, Bucket, ModelBucket, ModelTotal, ProjectTotal, Queries};
 pub use reader::Reader;
 
 /// How long a connection waits on a locked database before failing.

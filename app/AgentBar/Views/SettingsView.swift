@@ -4,6 +4,7 @@ enum SettingsTab: String, Sendable {
     case general
     case sources
     case iCloud = "icloud"
+    case tokscale
 }
 
 struct SettingsView: View {
@@ -18,6 +19,7 @@ struct SettingsView: View {
             Tab("General", systemImage: "gearshape", value: SettingsTab.general) { GeneralSettings() }
             Tab("Sources", systemImage: "externaldrive.connected.to.line.below", value: SettingsTab.sources) { SourcesSettings() }
             Tab("iCloud", systemImage: "icloud", value: SettingsTab.iCloud) { SyncSettings() }
+            Tab("tokscale", systemImage: "chart.bar.xaxis", value: SettingsTab.tokscale) { TokscaleSettings() }
         }
         .frame(width: 560)
         .task {
@@ -111,6 +113,76 @@ private struct GeneralSettings: View {
     static func hourLabel(_ hour: Int) -> String {
         let date = Calendar.current.date(from: DateComponents(hour: hour)) ?? .now
         return date.formatted(date: .omitted, time: .shortened)
+    }
+}
+
+// MARK: - tokscale
+
+private struct TokscaleSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let status = model.tokscale
+        Form {
+            Section {
+                Toggle("Submit usage to tokscale", isOn: Binding(
+                    get: { model.settings.tokscaleSubmitEnabled },
+                    set: { on in
+                        Task {
+                            await model.updateSettings { $0.tokscaleSubmitEnabled = on }
+                            if on { await model.submitToTokscaleIfDue() }
+                        }
+                    }
+                ))
+                LabeledContent("Account") {
+                    if status.signedIn {
+                        Text(status.username.map { "@\($0)" } ?? "Signed in")
+                    } else {
+                        Text("Not signed in").foregroundStyle(.secondary)
+                    }
+                }
+                if !status.signedIn {
+                    Text("Run `tokscale login` in Terminal. AgentBar uses that sign-in and never stores the token itself.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                LabeledContent("Last submitted") {
+                    if let last = status.lastSuccess {
+                        Text(last, format: .relative(presentation: .named))
+                    } else {
+                        Text("Never")
+                    }
+                }
+                if let error = status.lastError {
+                    Label(error, systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+                HStack {
+                    if model.isSubmittingToTokscale {
+                        ProgressView().controlSize(.small)
+                    }
+                    Spacer()
+                    Button("Submit Now") { Task { await model.submitToTokscale() } }
+                        .controlSize(.small)
+                        .disabled(!status.signedIn || model.isSubmittingToTokscale)
+                }
+            } footer: {
+                Text("""
+                    While this is on, AgentBar sends this Mac's daily token and cost totals per tool and \
+                    model to tokscale.ai every hour, for your tokscale profile. Prompts, code and project \
+                    names are never sent. Other Macs' usage isn't included; each Mac submits its own. \
+                    AgentBar submits as tokscale's own device on this Mac, so it replaces what \
+                    `tokscale submit` sends rather than adding to it.
+                    """)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(height: 360)
+        .task { await model.loadTokscaleStatus() }
     }
 }
 

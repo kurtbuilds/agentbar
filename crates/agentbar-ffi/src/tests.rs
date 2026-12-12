@@ -155,9 +155,11 @@ fn settings_roundtrip_and_shape_queries() {
             price_refresh_enabled: false,
             last_price_refresh_ms: Some(1),
             show_unpriced_warnings: false,
+            tokscale_submit_enabled: true,
         })
         .unwrap();
     let back = fx.core.settings().unwrap();
+    assert!(back.tokscale_submit_enabled);
     assert_eq!(back.rollover_hour, 7);
     assert!(back.onboarding_completed);
     assert!(!back.price_refresh_enabled && !back.show_unpriced_warnings);
@@ -348,4 +350,63 @@ fn sync_round_trip_between_two_macs() {
         a.core.sync_status().unwrap().last_error.as_deref(),
         Some("network down")
     );
+}
+
+#[test]
+fn tokscale_submission_needs_tokscale_login() {
+    let fx = Fx::new();
+    fx.finish_onboarding();
+    fx.core.ingest().unwrap();
+    assert!(
+        !fx.core.settings().unwrap().tokscale_submit_enabled,
+        "off by default"
+    );
+    assert_eq!(fx.core.tokscale_submission().unwrap(), None);
+    let st = fx.core.tokscale_status().unwrap();
+    assert!(!st.signed_in && st.last_attempt_ms.is_none());
+
+    let cfg = fx.dir.path().join("home/.config/tokscale");
+    std::fs::create_dir_all(&cfg).unwrap();
+    std::fs::write(
+        cfg.join("credentials.json"),
+        r#"{"token":"tk_test","username":"octo","createdAt":"x"}"#,
+    )
+    .unwrap();
+    std::fs::write(cfg.join("device.json"), r#"{"id":"dev_test"}"#).unwrap();
+
+    let sub = fx.core.tokscale_submission().unwrap().unwrap();
+    assert_eq!(sub.url, "https://tokscale.ai/api/submit");
+    assert_eq!(sub.token, "tk_test");
+    assert_eq!(sub.username.as_deref(), Some("octo"));
+    assert_eq!(sub.device_id, "dev_test");
+    assert!(sub.days > 0 && sub.total_tokens > 0);
+    let body: serde_json::Value = serde_json::from_str(&sub.body).unwrap();
+    assert_eq!(body["device"]["id"], "dev_test");
+    assert_eq!(body["meta"]["version"], "agentbar-0.0.0-test");
+    assert_eq!(
+        body["summary"]["totalTokens"].as_u64(),
+        Some(sub.total_tokens)
+    );
+    assert_eq!(
+        body["contributions"].as_array().unwrap().len() as u64,
+        sub.days
+    );
+
+    fx.core
+        .tokscale_record_result(Some("401: Invalid API token".into()))
+        .unwrap();
+    let st = fx.core.tokscale_status().unwrap();
+    assert!(st.signed_in);
+    assert_eq!(st.username.as_deref(), Some("octo"));
+    assert!(st.last_attempt_ms.is_some() && st.last_success_ms.is_none());
+    assert_eq!(st.last_error.as_deref(), Some("401: Invalid API token"));
+    fx.core.tokscale_record_result(None).unwrap();
+    let st = fx.core.tokscale_status().unwrap();
+    assert!(st.last_success_ms.is_some() && st.last_error.is_none());
+
+    // Disabled sources are left out.
+    fx.core
+        .set_source_enabled(CoreSource::Claude, false)
+        .unwrap();
+    assert_eq!(fx.core.tokscale_submission().unwrap().unwrap().days, 0);
 }

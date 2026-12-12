@@ -96,6 +96,15 @@ actor MockUsageProvider: UsageProvider {
     // Sync state, entirely in memory.
     private var sync = SyncStatus()
 
+    // tokscale: a synthetic sign-in, no real account.
+    private var tokscale = TokscaleStatus(signedIn: true, username: "example")
+
+    /// Signs the mock in or out of tokscale (tests).
+    func setTokscaleSignedIn(_ signedIn: Bool) {
+        tokscale.signedIn = signedIn
+        tokscale.username = signedIn ? "example" : nil
+    }
+
     /// - Parameters:
     ///   - latency: Simulated time per query; previews and tests pass `.zero`.
     init(
@@ -567,6 +576,26 @@ actor MockUsageProvider: UsageProvider {
         }
         appSettings.lastPriceRefresh = nowProvider()
         return false
+    }
+
+    // MARK: - tokscale
+
+    func tokscaleSubmission() async throws -> TokscaleSubmission? {
+        guard tokscale.signedIn else { return nil }
+        let days = Set(records.filter { enabled[$0.source] ?? false }.map(\.day)).count
+        return TokscaleSubmission(
+            url: URL(string: "https://tokscale.example/api/submit")!, token: "mock-token",
+            username: tokscale.username, deviceID: "mock-device", body: Data(#"{"contributions":[]}"#.utf8),
+            days: days, totalTokens: 0, totalCost: 0)
+    }
+
+    func tokscaleStatus() async throws -> TokscaleStatus { tokscale }
+
+    func recordTokscaleResult(error: String?) async throws {
+        let now = nowProvider()
+        tokscale.lastAttempt = now
+        tokscale.lastError = error
+        if error == nil { tokscale.lastSuccess = now }
     }
 
     // MARK: - Sync

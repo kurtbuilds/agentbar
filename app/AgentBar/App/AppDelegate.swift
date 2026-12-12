@@ -30,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// FSEvents + 5-minute ingest triggers; only with the real core.
     private var scheduler: IngestScheduler?
     private var priceTimer: Timer?
+    private var tokscaleTimer: Timer?
     private var syncTimer: Timer?
     private let rustProvider: RustUsageProvider?
     let updater = AppUpdater()
@@ -150,7 +151,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             scheduler?.start()
             startSyncTimer()
-            if rustProvider != nil { await startPriceRefresh() }
+            if rustProvider != nil {
+                await startPriceRefresh()
+                await startTokscaleSubmission()
+            }
         }
     }
 
@@ -205,6 +209,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshPricesIfDue() async {
         await model.refreshPricesIfDue(cache: AppPaths.current.modelsDevCache, fetch: AppModel.fetchModelsDev)
+    }
+
+    /// tokscale: checked now and every 10 minutes; a submission runs at most hourly, and only
+    /// while it's turned on in Settings and `tokscale login` has signed this Mac in.
+    private func startTokscaleSubmission() async {
+        await model.submitToTokscaleIfDue()
+        tokscaleTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in
+            Task { @MainActor in await self?.model.submitToTokscaleIfDue() }
+        }
     }
 
     /// Watches the enabled sources' folders again whenever the set of enabled sources changes.

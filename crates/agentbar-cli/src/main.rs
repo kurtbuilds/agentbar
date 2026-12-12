@@ -8,6 +8,7 @@ mod sources;
 mod style;
 mod summary;
 mod sync;
+mod tokscale;
 
 use agentbar_core::{
     DateRange, DayBoundary, Engine, Env, Filter, IngestError, Metric, Reader, SourceKind, Store,
@@ -64,6 +65,9 @@ enum Command {
     Ingest(ingest::IngestArgs),
     /// What the app's iCloud sync has uploaded and downloaded
     Sync,
+    /// Print the JSON `tokscale submit` would send, from this Mac's usage
+    /// (a dry run: nothing is sent)
+    Tokscale(tokscale::TokscaleArgs),
 }
 
 /// Date range and source filter shared by the report commands.
@@ -286,6 +290,7 @@ fn run(cli: Cli, env: Env) -> Result<(), String> {
         Command::Weekly(args) => reports::weekly(&ctx, &args),
         Command::Gauge(args) => gauge::run(&ctx, &args),
         Command::Heatmap(args) => heatmap::run(&ctx, &args),
+        Command::Tokscale(args) => tokscale::run(&ctx, &env.home, &args),
         Command::Sync => unreachable!("handled above"),
     }
 }

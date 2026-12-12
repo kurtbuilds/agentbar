@@ -33,6 +33,17 @@ pub struct Bucket {
     pub amount: Amount,
 }
 
+/// Usage of one source and model in one 15-minute UTC bucket, from this
+/// machine's own events only (see [`Queries::local_model_buckets`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelBucket {
+    pub source: SourceKind,
+    pub model: String,
+    /// UTC ms of the bucket start (a multiple of [`BUCKET_MS`]).
+    pub start_ms: i64,
+    pub amount: Amount,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectTotal {
     /// `None` = events without a working directory.
@@ -352,6 +363,39 @@ pub(super) fn model_totals(
         .collect())
 }
 
+/// This machine's own events per source, model and 15-minute bucket. Other
+/// machines' rollups (`remote_rollup`) and synced rows owned by another
+/// machine are left out: each machine reports only its own usage.
+pub(super) fn local_model_buckets(
+    conn: &Connection,
+    sources: &[SourceKind],
+    start_ms: i64,
+    end_ms: i64,
+) -> Result<Vec<ModelBucket>> {
+    range_query(
+        conn,
+        "usage_event",
+        sources,
+        start_ms,
+        end_ms,
+        &format!("source_id, model, ts_utc / {BUCKET_MS} AS b, {AMOUNT_COLUMNS}"),
+        // `range_query` appends this after its WHERE clause.
+        "AND origin_machine = (SELECT value FROM setting WHERE key = 'machine_id') \
+         GROUP BY source_id, model, b ORDER BY b, source_id, model",
+        |r| {
+            let Some(source) = source_of(r, 0)? else {
+                return Ok(None);
+            };
+            Ok(Some(ModelBucket {
+                source,
+                model: r.get(1)?,
+                start_ms: r.get::<_, i64>(2)? * BUCKET_MS,
+                amount: amount_at(r, 3)?,
+            }))
+        },
+    )
+}
+
 pub mod sealed {
     /// Gives [`super::Queries`] a connection. Not nameable outside the crate,
     /// so only [`crate::Store`] and [`crate::Reader`] implement `Queries`.
@@ -404,6 +448,17 @@ pub trait Queries: sealed::WithConn {
         end_ms: i64,
     ) -> Result<Vec<ModelTotal>> {
         self.with_conn(|c| model_totals(c, sources, start_ms, end_ms))
+    }
+
+    /// This machine's own events per source, model and 15-minute bucket,
+    /// without other machines' usage.
+    fn local_model_buckets(
+        &self,
+        sources: &[SourceKind],
+        start_ms: i64,
+        end_ms: i64,
+    ) -> Result<Vec<ModelBucket>> {
+        self.with_conn(|c| local_model_buckets(c, sources, start_ms, end_ms))
     }
 }
 

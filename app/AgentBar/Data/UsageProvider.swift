@@ -70,6 +70,15 @@ protocol UsageProvider: Sendable {
     @discardableResult
     @concurrent func applyModelsDev(_ json: Data) async throws -> Bool
 
+    // MARK: tokscale
+
+    /// The submission to send now, or `nil` when `tokscale login` hasn't saved a token on this Mac.
+    @concurrent func tokscaleSubmission() async throws -> TokscaleSubmission?
+    /// Sign-in and the outcome of past submissions. Cheap: reads two small files and the database.
+    @concurrent func tokscaleStatus() async throws -> TokscaleStatus
+    /// Records a finished attempt; `error == nil` is a success.
+    @concurrent func recordTokscaleResult(error: String?) async throws
+
     // MARK: iCloud sync
 
     /// Last upload and download, the last error, rollups waiting to upload, the other Macs whose

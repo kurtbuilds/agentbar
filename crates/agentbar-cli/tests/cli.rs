@@ -114,3 +114,58 @@ fn sources_lists_and_toggles() {
     let out = f.stdout(&["sources", "--enable", "codex", "--no-ingest"]);
     assert_eq!(row(&out, "codex")[2], "enabled");
 }
+
+#[test]
+fn tokscale_writes_a_consistent_payload() {
+    let f = Fixture::new();
+    let out = f.stdout(&["tokscale"]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let days = v["contributions"].as_array().unwrap();
+    assert!(!days.is_empty());
+    // No tokscale device.json in the temp home: AgentBar's machine id.
+    assert!(v["device"]["id"].as_str().is_some_and(|id| !id.is_empty()));
+    assert!(
+        v["meta"]["version"]
+            .as_str()
+            .unwrap()
+            .starts_with("agentbar-")
+    );
+    let day_tokens: u64 = days
+        .iter()
+        .map(|d| d["totals"]["tokens"].as_u64().unwrap())
+        .sum();
+    assert_eq!(v["summary"]["totalTokens"].as_u64().unwrap(), day_tokens);
+    for d in days {
+        let rows: u64 = d["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                ["input", "output", "cacheRead", "cacheWrite", "reasoning"]
+                    .iter()
+                    .map(|k| c["tokens"][k].as_u64().unwrap())
+                    .sum::<u64>()
+            })
+            .sum();
+        assert_eq!(rows, d["totals"]["tokens"].as_u64().unwrap(), "{d}");
+    }
+
+    // --out writes the same JSON to a file; --device-id overrides.
+    let path = f.home.path().join("payload.json");
+    let r = f.run(&[
+        "tokscale",
+        "--no-ingest",
+        "--device-id",
+        "my-mac",
+        "--out",
+        path.to_str().unwrap(),
+    ]);
+    assert!(r.ok, "{}", r.stderr);
+    assert!(r.stdout.is_empty());
+    assert!(r.stderr.contains("Nothing was sent"), "{}", r.stderr);
+    let file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(file["device"]["id"], "my-mac");
+    assert_eq!(file["contributions"], v["contributions"]);
+    assert!(!f.run(&["tokscale", "--device-id", "bad id"]).ok);
+}

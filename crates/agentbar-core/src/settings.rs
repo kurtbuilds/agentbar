@@ -17,6 +17,9 @@ pub mod keys {
     pub const LAST_PRICE_REFRESH_MS: &str = "prices.last_refresh_ms";
     /// `"1"`/`"0"`: show "includes N unpriced tokens" warnings.
     pub const SHOW_UNPRICED_WARNINGS: &str = "show_unpriced_warnings";
+    /// `"1"`/`"0"`: submit this machine's usage to tokscale in the
+    /// background (see [`crate::tokscale`]). Off unless turned on.
+    pub const TOKSCALE_SUBMIT_ENABLED: &str = "tokscale.submit_enabled";
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,6 +32,7 @@ pub struct Settings {
     /// Read-only for callers: [`Settings::save`] never writes it.
     pub last_price_refresh_ms: Option<i64>,
     pub show_unpriced_warnings: bool,
+    pub tokscale_submit_enabled: bool,
 }
 
 impl Default for Settings {
@@ -39,6 +43,7 @@ impl Default for Settings {
             price_refresh_enabled: true,
             last_price_refresh_ms: None,
             show_unpriced_warnings: true,
+            tokscale_submit_enabled: false,
         }
     }
 }
@@ -73,6 +78,10 @@ impl Settings {
                 get(keys::SHOW_UNPRICED_WARNINGS)?,
                 d.show_unpriced_warnings,
             ),
+            tokscale_submit_enabled: flag(
+                get(keys::TOKSCALE_SUBMIT_ENABLED)?,
+                d.tokscale_submit_enabled,
+            ),
         })
     }
 
@@ -96,6 +105,10 @@ impl Settings {
         store.set_setting(
             keys::SHOW_UNPRICED_WARNINGS,
             flag_str(self.show_unpriced_warnings),
+        )?;
+        store.set_setting(
+            keys::TOKSCALE_SUBMIT_ENABLED,
+            flag_str(self.tokscale_submit_enabled),
         )
     }
 
@@ -181,6 +194,7 @@ mod tests {
             price_refresh_enabled: false,
             last_price_refresh_ms: Some(7),
             show_unpriced_warnings: false,
+            tokscale_submit_enabled: true,
         };
         s.save(&store).unwrap();
         let back = reader.settings().unwrap();
