@@ -433,10 +433,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Task { await model.refresh() }
     }
 
+    /// Shows `window` in front of other apps and makes it key.
+    ///
+    /// - Switching from `.accessory` to `.regular` takes effect asynchronously, and a status
+    ///   item's action fires on mouse-down while the menu bar is still tracking, so an
+    ///   activation requested right then can be dropped and the window opens behind the
+    ///   frontmost app. Order it front regardless, and activate again on the next turn of the
+    ///   run loop once the policy change and the click have settled.
     private func present(_ window: NSWindow) {
         NSApp.setActivationPolicy(.regular)
-        window.makeKeyAndOrderFront(nil)
+        if window.isMiniaturized { window.deminiaturize(nil) }
         NSApp.activate()
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        DispatchQueue.main.async {
+            guard window.isVisible else { return }
+            NSApp.activate()
+            window.makeKeyAndOrderFront(nil)
+        }
     }
 
     // MARK: - Windows
