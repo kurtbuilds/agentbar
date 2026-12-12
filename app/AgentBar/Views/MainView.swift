@@ -10,22 +10,13 @@ struct MainView: View {
         NavigationSplitView(columnVisibility: $columnVisibility) {
             SidebarView()
                 .navigationSplitViewColumnWidth(min: 180, ideal: 210, max: 280)
+                .toolbar(removing: .sidebarToggle)
         } detail: {
             DetailView()
         }
         .navigationTitle(model.title(for: model.selection))
         .navigationSubtitle(subtitle)
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                Button {
-                    withAnimation {
-                        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
-                    }
-                } label: {
-                    Label("Toggle Sidebar", systemImage: "sidebar.left")
-                }
-                .help("Show or hide the sidebar")
-            }
             MainToolbar()
         }
         .sheet(isPresented: $model.showOnboarding) { OnboardingView() }
