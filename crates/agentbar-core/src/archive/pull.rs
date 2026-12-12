@@ -34,6 +34,12 @@ pub struct PullReport {
     /// Rows in imported snapshots that were not stored (unknown source,
     /// implausible timestamp).
     pub rows_skipped: u64,
+    /// Snapshots imported earlier that are gone from the archive.
+    pub files_gone: u64,
+    /// Rows this machine had handed to another machine that it took back,
+    /// because that machine's snapshot no longer holds them or is gone
+    /// (SPEC §4.1 "Cross-Mac dedupe"). They are exported on the next push.
+    pub events_reclaimed: u64,
     /// Keys whose content is not on this Mac (iCloud placeholders). The app
     /// should ask iCloud to download them; the next pull retries them.
     pub not_local: Vec<String>,
@@ -56,6 +62,11 @@ impl Engine {
     /// before the first ingest so local logs merge into the restored rows.
     ///
     /// This machine's own current folder is skipped: its rows originate here.
+    /// A row this machine handed to another machine is taken back when that
+    /// machine's snapshot of the month no longer holds it, or the snapshot is
+    /// gone (see [`crate::Store::import_snapshot`]), so a row dropped by its
+    /// owner ("Delete stored data") stays in the archive through the other
+    /// Macs that still have it.
     /// Downloads and validation run without the ingest lock; it is taken per
     /// snapshot only while its rows are written, so an ingest is never
     /// blocked for long. A bad or missing snapshot is reported in
@@ -88,7 +99,10 @@ impl Engine {
             });
         }
         let self_id = store.machine_id().to_string();
-        for (n, object) in sink.list(MACHINES_PREFIX)?.into_iter().enumerate() {
+        let listed = sink.list(MACHINES_PREFIX)?;
+        let listed_keys: std::collections::HashSet<String> =
+            listed.iter().map(|o| o.key.clone()).collect();
+        for (n, object) in listed.into_iter().enumerate() {
             let Some((machine, month)) = parse_snapshot_key(&object.key) else {
                 continue;
             };
@@ -137,8 +151,9 @@ impl Engine {
             match snapshot {
                 Ok(snap) => {
                     let pricing = self.sync_pricing()?;
-                    report.events_upserted +=
-                        store.import_snapshot(&snap, &file, &pricing, now_ms())?;
+                    let import = store.import_snapshot(&snap, &file, &pricing, now_ms())?;
+                    report.events_upserted += import.upserted;
+                    report.events_reclaimed += import.reclaimed;
                     report.rows_skipped += snap.skipped;
                     report.files_imported += 1;
                 }
@@ -153,6 +168,16 @@ impl Engine {
                     });
                 }
             }
+        }
+        // Snapshots that disappeared: their machine owns nothing in that
+        // month any more, so rows still handed to it here are taken back.
+        for file in store.others_archive_files()? {
+            if listed_keys.contains(&file.key) {
+                continue;
+            }
+            let _lock = self.lock(true)?;
+            report.events_reclaimed += store.forget_archive_file(&file)?;
+            report.files_gone += 1;
         }
         report.finished_ms = now_ms();
         Ok(report)

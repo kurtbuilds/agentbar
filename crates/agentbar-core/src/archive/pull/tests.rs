@@ -226,6 +226,162 @@ fn own_folder_is_not_reimported() {
     assert_eq!(r.files_seen, 0);
 }
 
+/// Push then pull on every Mac, `rounds` times, so ownership settles.
+fn sync(macs: &[&Mac], sink: &FolderSink, rounds: usize) {
+    for _ in 0..rounds {
+        for mac in macs {
+            mac.push(sink).unwrap();
+        }
+        for mac in macs {
+            mac.pull(sink);
+        }
+    }
+}
+
+/// Keys of every snapshot row in the archive, with how many snapshots hold
+/// each.
+fn archived(sink: &FolderSink, macs: &[&Mac]) -> std::collections::BTreeMap<String, usize> {
+    let mut keys = std::collections::BTreeMap::new();
+    for mac in macs {
+        let path = sink.root().join(snapshot_key(&mac.id(), "2023-11"));
+        if path.exists() {
+            for k in exported(sink, mac) {
+                *keys.entry(k).or_insert(0) += 1;
+            }
+        }
+    }
+    keys
+}
+
+fn codex_event(key: &str) -> crate::store::EventRecord {
+    let mut e = ev(key, NOV + 5000, 9);
+    e.event.source = SourceKind::Codex;
+    e
+}
+
+#[test]
+fn rows_dropped_by_their_owner_are_reclaimed_by_a_mac_that_has_them() {
+    let (_d, sink) = folder();
+    let (a, b) = two_macs();
+    let (small, big) = if a.id() < b.id() { (&a, &b) } else { (&b, &a) };
+    // The owner keeps other rows that month, so its snapshot shrinks rather
+    // than going away.
+    small
+        .store()
+        .upsert_events(&[codex_event("codex-1")])
+        .unwrap();
+    sync(&[&a, &b], &sink, 2);
+    assert_eq!(owner(big, "shared-1"), small.id());
+    let total = summary(big).all_time.tokens.input;
+    assert_eq!(total, 5 + 6 + 7 + 8 + 9);
+
+    // The owner deletes its Claude data: its snapshot drops those rows.
+    small.engine.delete_source_data(SourceKind::Claude).unwrap();
+    small.push(&sink).unwrap();
+    assert_eq!(exported(&sink, small), ["codex-1"]);
+
+    // The other Mac still has them and takes them back: the shared chat and
+    // the owner's own chat, which it had imported. The Codex row is still
+    // in the owner's snapshot and stays with it.
+    let r = big.pull(&sink);
+    assert_eq!((r.files_imported, r.events_reclaimed), (1, 3));
+    for key in ["shared-1", "shared-2"] {
+        assert_eq!(owner(big, key), big.id());
+    }
+    let codex = big.store().get_event(SourceKind::Codex, "codex-1").unwrap();
+    assert_eq!(codex.unwrap().origin_machine.unwrap(), small.id());
+    assert_eq!(big.store().dirty_months().unwrap(), ["2023-11"]);
+    big.push(&sink).unwrap();
+    // Every row is in the archive again, exactly once.
+    let keys = archived(&sink, &[&a, &b]);
+    assert_eq!(keys.len(), 5);
+    assert!(keys.values().all(|&n| n == 1), "{keys:?}");
+    let c = Mac::new();
+    c.pull(&sink);
+    assert_eq!(summary(&c).all_time.tokens.input, total);
+
+    // Pulling again changes nothing.
+    let again = big.pull(&sink);
+    assert_eq!((again.files_imported, again.events_reclaimed), (0, 0));
+    // The Mac that deleted may see the rows again in the other Mac's
+    // snapshot; they stay owned by that Mac, so it never exports them.
+    small.pull(&sink);
+    assert_eq!(owner(small, "shared-1"), big.id());
+    small.push(&sink).unwrap();
+    assert_eq!(exported(&sink, small), ["codex-1"]);
+    assert!(archived(&sink, &[&a, &b]).values().all(|&n| n == 1));
+}
+
+#[test]
+fn three_macs_converge_on_one_new_owner_when_the_owner_deletes_everything() {
+    let (_d, sink) = folder();
+    let macs = [Mac::new(), Mac::new(), Mac::new()];
+    let mut sorted: Vec<&Mac> = macs.iter().collect();
+    sorted.sort_by_key(|m| m.id());
+    let [s, m, l] = [sorted[0], sorted[1], sorted[2]];
+    for (mac, own) in [(s, "only-s"), (m, "only-m"), (l, "only-l")] {
+        mac.log("chat.jsonl", "shared-1 1000 5\nshared-2 2000 6\n");
+        mac.log("own.jsonl", &format!("{own} 3000 7\n"));
+        mac.engine.ingest().unwrap();
+    }
+    let all = [s, m, l];
+    sync(&all, &sink, 2);
+    let total = summary(l).all_time.tokens.input;
+    assert_eq!(total, 5 + 6 + 3 * 7);
+    for mac in all {
+        assert_eq!(owner(mac, "shared-1"), s.id());
+    }
+    assert_eq!(archived(&sink, &all)["shared-1"], 1);
+
+    // The owner deletes all its data: its folder goes away entirely.
+    s.engine.delete_source_data(SourceKind::Claude).unwrap();
+    let r = s.push(&sink).unwrap();
+    assert_eq!(r.months_removed, ["2023-11"]);
+    assert!(!sink.root().join(snapshot_key(&s.id(), "2023-11")).exists());
+
+    // Both other Macs notice the snapshot is gone and take its rows back.
+    for mac in [m, l] {
+        let r = mac.pull(&sink);
+        assert_eq!((r.files_gone, r.events_reclaimed), (1, 3));
+        assert_eq!(owner(mac, "shared-1"), mac.id());
+    }
+    // For a moment both export them; the next pull settles on the smaller id
+    // and the larger one drops them again.
+    sync(&[m, l], &sink, 2);
+    for mac in [m, l] {
+        assert_eq!(owner(mac, "shared-1"), m.id());
+        assert_eq!(owner(mac, "only-s"), m.id());
+        assert_eq!(owner(mac, "only-l"), l.id());
+    }
+    assert_eq!(exported(&sink, l), ["only-l"]);
+    let keys = archived(&sink, &all);
+    assert_eq!(keys.len(), 5);
+    assert!(keys.values().all(|&n| n == 1), "{keys:?}");
+    let c = Mac::new();
+    let rc = c.pull(&sink);
+    assert_eq!(rc.files_imported, 2);
+    assert_eq!(summary(&c).all_time.tokens.input, total);
+    // Settled: another round reclaims and rewrites nothing.
+    for mac in [m, l] {
+        assert_eq!(mac.pull(&sink).events_reclaimed, 0);
+        assert!(mac.push(&sink).unwrap().months_written.is_empty());
+    }
+}
+
+#[test]
+fn snapshots_that_keep_their_rows_reclaim_nothing() {
+    let (_d, sink) = folder();
+    let (a, b) = two_macs();
+    sync(&[&a, &b], &sink, 2);
+    b.store().exec("DELETE FROM archive_file", []).unwrap();
+    let r = b.pull(&sink);
+    assert_eq!(
+        (r.files_imported, r.events_reclaimed, r.files_gone),
+        (1, 0, 0)
+    );
+    assert!(b.push(&sink).unwrap().months_written.is_empty());
+}
+
 #[test]
 fn unavailable_destination_fails_the_pull() {
     let dir = tempfile::tempdir().unwrap();

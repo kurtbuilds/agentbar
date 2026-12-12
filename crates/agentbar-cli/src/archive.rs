@@ -90,6 +90,12 @@ pub fn run(engine: &Engine, env: &Env, action: Action) -> Result<(), String> {
                 r.events_upserted,
                 r.finished_ms - r.started_ms
             );
+            if r.events_reclaimed > 0 {
+                println!(
+                    "Took back {} event(s) another Mac no longer backs up; they are pushed from here",
+                    r.events_reclaimed
+                );
+            }
             if r.rows_skipped > 0 {
                 println!("Skipped {} row(s) this version cannot read", r.rows_skipped);
             }
