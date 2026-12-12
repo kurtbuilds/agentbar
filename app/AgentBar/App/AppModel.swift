@@ -668,15 +668,6 @@ final class AppModel {
         await reloadSync()
     }
 
-    /// Whether quitting should wait for uploads.
-    var hasUnsentChanges: Bool { cloudStarted && (sync?.pendingRollups ?? 0) > 0 }
-
-    /// The upload at quit: whatever is pending, for at most `timeout`.
-    func sendBeforeQuit(timeout: Duration) async {
-        guard cloudStarted, let cloud else { return }
-        await cloud.sendPending(timeout: timeout)
-    }
-
     /// Other Macs' usage changed (called by `CloudSync`), or only the sync status did.
     func cloudDidChange(data: Bool) async {
         if data { await invalidate(.dataChanged) } else { await reloadSync() }

@@ -114,9 +114,8 @@ struct AppModelSyncTests {
         await model.reloadSync()
         #expect(model.iCloudAccount == .unsupported)
         #expect(model.notices.isEmpty)
-        // Nothing to sync with: these do nothing.
+        // Nothing to sync with: this does nothing.
         await model.syncNow()
-        #expect(!model.hasUnsentChanges)
     }
 
     @Test("A dismissed notice stays hidden across launches while its condition lasts")

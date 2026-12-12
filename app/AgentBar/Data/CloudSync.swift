@@ -40,8 +40,6 @@ protocol CloudSyncing: Sendable {
     /// Download and upload now (launch, "Sync Now", hourly, wake, push). Throws the CloudKit
     /// error, if any.
     func syncNow() async throws
-    /// Syncs, giving up after `timeout` (at quit).
-    func sendPending(timeout: Duration) async
     func accountStatus() async -> ICloudAccount
 }
 
@@ -167,16 +165,6 @@ actor CloudSync: CloudSyncing {
         let task = Task { try await self.runSyncs() }
         current = task
         try await task.value
-    }
-
-    func sendPending(timeout: Duration) async {
-        guard started else { return }
-        await withTaskGroup(of: Void.self) { group in
-            group.addTask { try? await self.syncNow() }
-            group.addTask { try? await Task.sleep(for: timeout) }
-            await group.next()
-            group.cancelAll()
-        }
     }
 
     func accountStatus() async -> ICloudAccount {

@@ -154,38 +154,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// How long quitting waits for the upload of unsent usage.
-    static let quitUploadLimit: TimeInterval = 10
-
-    /// Uploads this Mac's unsent usage before quitting (for at most `quitUploadLimit`). Whatever
-    /// doesn't make it stays marked in the database and goes up at the next launch.
-    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model.hasUnsentChanges else { return .terminateNow }
-        Task { await model.sendBeforeQuit(timeout: .seconds(Self.quitUploadLimit)); replyToTerminate() }
-        Task {
-            try? await Task.sleep(for: .seconds(Self.quitUploadLimit + 1))
-            replyToTerminate()
-        }
-        return .terminateLater
-    }
-
-    private var repliedToTerminate = false
-
-    private func replyToTerminate() {
-        guard !repliedToTerminate else { return }
-        repliedToTerminate = true
-        NSApp.reply(toApplicationShouldTerminate: true)
-    }
-
     private var terminationSignal: DispatchSourceSignal?
     private var receivedSIGTERM = false
 
-    /// `SIGTERM` (`kill <pid>`, `pkill`) quits like the Quit menu item, so the unsent history
-    /// is uploaded first, instead of killing the process on the spot. It also gives scripts a
-    /// way to quit one specific instance by PID.
+    /// `SIGTERM` (`kill <pid>`, `pkill`) quits like the Quit menu item, through AppKit's normal
+    /// termination, instead of killing the process on the spot. It also gives scripts a way to
+    /// quit one specific instance by PID.
     ///
     /// A process sent `SIGTERM` is expected to exit soon: a second `SIGTERM`, or the first one
-    /// not having quit the app a few seconds past the upload limit, ends it the default way.
+    /// not having quit the app within a few seconds, ends it the default way.
     private func handleTerminationSignal() {
         signal(SIGTERM, SIG_IGN)
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
@@ -199,7 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func terminationSignalReceived() {
         guard !receivedSIGTERM else { return Self.dieFromSIGTERM() }
         receivedSIGTERM = true
-        DispatchQueue.global().asyncAfter(deadline: .now() + Self.quitUploadLimit + 5) {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 5) {
             Self.dieFromSIGTERM()
         }
         quit(nil)
@@ -411,10 +388,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// - AppKit refuses `terminate(_:)` while a window has a sheet attached, so the onboarding
     ///   sheet would make the app unquittable: end any sheet first.
     /// - `terminate(_:)` runs from a run-loop callout, never from inside a main-queue block
-    ///   (a `Task` on the main actor, a dispatch source): while `applicationShouldTerminate`
-    ///   waits (`.terminateLater`), AppKit spins a nested run loop, and a nested run loop
-    ///   doesn't drain the main queue it was started from. The quit-time upload and its time
-    ///   limit, both main-actor tasks, would never run and the app would never quit.
+    ///   (a `Task` on the main actor, a dispatch source), so anything AppKit runs while
+    ///   terminating doesn't sit inside a main-queue block that hasn't returned.
+    ///
+    /// Quitting doesn't wait for iCloud: unsent usage stays marked in the database and is
+    /// uploaded at the next launch.
     @objc func quit(_ sender: Any?) {
         for window in NSApp.windows {
             if let sheet = window.attachedSheet { window.endSheet(sheet) }

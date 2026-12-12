@@ -61,7 +61,6 @@ actor MockCloudSync: CloudSyncing {
     func stop(forget: Bool) async { started = false }
     func localDataChanged() async { localChanges += 1 }
     func syncNow() async throws { syncs += 1 }
-    func sendPending(timeout: Duration) async {}
     func accountStatus() async -> ICloudAccount { account }
 }
 
