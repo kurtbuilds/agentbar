@@ -1,5 +1,8 @@
 import AppKit
+import os
 import SwiftUI
+
+private let activationLog = Logger(subsystem: "com.kurtbuilds.AgentBar", category: "activation")
 
 /// Entry point. AgentBar is an `LSUIElement` app: it lives in the menu bar and only shows a
 /// Dock icon (`.regular` activation policy) while one of its windows is open.
@@ -454,21 +457,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Shows `window` in front of other apps and makes it key.
     ///
-    /// - Switching from `.accessory` to `.regular` takes effect asynchronously, so an
-    ///   activation requested right then can be dropped and the window opens behind the
-    ///   frontmost app. Order it front regardless, and activate again on the next turn of the
-    ///   run loop once the policy change has settled. (The status item's left click fires on
-    ///   mouse-up for the same reason; see `setUpStatusItem`.)
+    /// A status item click does not activate the app, so we have to take focus ourselves, and
+    /// two things get in the way:
+    ///
+    /// - `NSApp.activate()` is only a *request*: macOS grants it when the frontmost app has
+    ///   yielded, which it has not when the user clicks our menu bar icon. Use
+    ///   `activate(ignoringOtherApps:)`, which takes focus outright.
+    /// - Switching from `.accessory` to `.regular` settles asynchronously (it round-trips
+    ///   through the Dock), and an activation sent before it settles is dropped. So don't
+    ///   assume one call worked: retry until `NSApp.isActive` says it did.
     private func present(_ window: NSWindow) {
         NSApp.setActivationPolicy(.regular)
         if window.isMiniaturized { window.deminiaturize(nil) }
-        NSApp.activate()
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
-        DispatchQueue.main.async {
-            guard window.isVisible else { return }
-            NSApp.activate()
+        presentGeneration += 1
+        activate(for: window, generation: presentGeneration, attemptsLeft: 10)
+    }
+
+    /// Bumped by each `present`, so an older retry loop stops when a newer one starts.
+    private var presentGeneration = 0
+
+    /// Activates the app for `window`, checking back every 50 ms until it is frontmost.
+    private func activate(for window: NSWindow, generation: Int, attemptsLeft: Int) {
+        guard generation == presentGeneration, window.isVisible else { return }
+        if NSApp.isActive {
             window.makeKeyAndOrderFront(nil)
+            return
+        }
+        guard attemptsLeft > 0 else {
+            activationLog.error("Could not activate AgentBar to show \(window.title, privacy: .public)")
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+            self?.activate(for: window, generation: generation, attemptsLeft: attemptsLeft - 1)
         }
     }
 
