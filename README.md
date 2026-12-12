@@ -1,3 +1,5 @@
+<img src="app/AgentBar/Assets.xcassets/AppIcon.appiconset/icon-128@2x.png" width="96" alt="AgentBar logo">
+
 # AgentBar
 
 A native macOS menu bar app that tracks token usage and estimated API cost for
