@@ -42,6 +42,8 @@ private struct GeneralSettings: View {
 
     var body: some View {
         Form {
+            MenuBarSettings()
+
             Section {
                 Picker("Day starts at", selection: Binding(
                     get: { model.settings.rolloverHour },
@@ -103,12 +105,90 @@ private struct GeneralSettings: View {
             }
         }
         .formStyle(.grouped)
-        .frame(height: 400)
+        .frame(height: 460)
     }
 
     static func hourLabel(_ hour: Int) -> String {
         let date = Calendar.current.date(from: DateComponents(hour: hour)) ?? .now
         return date.formatted(date: .omitted, time: .shortened)
+    }
+}
+
+// MARK: - Menu bar
+
+private struct MenuBarSettings: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        Section {
+            Picker("Ring shows", selection: $model.menuBarIndicator) {
+                ForEach(MenuBarIndicator.allCases) { Text($0.title).tag($0) }
+            }
+            if model.menuBarIndicator == .subscription {
+                let quota = model.quota
+                let now = model.minute
+                QuotaRow(source: .claude, quota: quota.snapshot.claude, now: now,
+                         note: QuotaText.claudeNote(quota.snapshot, now: now))
+                QuotaRow(source: .codex, quota: quota.snapshot.codex, now: now,
+                         note: quota.snapshot.codex == nil && quota.lastChecked != nil
+                            ? "No limits in recent Codex logs" : nil)
+                HStack {
+                    if let checked = quota.lastChecked {
+                        Text("Checked \(checked, format: .relative(presentation: .named))")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Check Now") { Task { await quota.check() } }
+                        .controlSize(.small)
+                        .disabled(quota.isChecking)
+                }
+            }
+        } header: {
+            Text("Menu bar")
+        } footer: {
+            Text(footer)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var footer: String {
+        switch model.menuBarIndicator {
+        case .activity:
+            "How far today's usage is toward a usual day."
+        case .subscription:
+            "How close your fullest subscription limit is to running out. Claude's limits are checked every 5 minutes using Claude Code's own sign-in, which AgentBar borrows but never stores or refreshes; macOS may ask once to allow it. Codex's come from its local logs."
+        }
+    }
+}
+
+private struct QuotaRow: View {
+    let source: SourceID
+    let quota: ProviderQuota?
+    let now: Date
+    let note: String?
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            SourceIcon(source: source)
+                .alignmentGuide(.firstTextBaseline) { $0[VerticalAlignment.center] + 4 }
+            VStack(alignment: .leading, spacing: 2) {
+                Text(source.defaultName).font(.body.weight(.medium))
+                let windows = QuotaSnapshot(claude: source == .claude ? quota : nil,
+                                            codex: source == .codex ? quota : nil).windows(at: now)
+                ForEach(Array(windows.enumerated()), id: \.offset) { _, w in
+                    Text(QuotaText.line(w, now: now, includeSource: false))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if let note {
+                    Text(note).font(.caption).foregroundStyle(.secondary)
+                } else if windows.isEmpty {
+                    Text("No data yet").font(.caption).foregroundStyle(.tertiary)
+                }
+            }
+        }
     }
 }
 

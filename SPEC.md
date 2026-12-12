@@ -10,7 +10,7 @@ Status: draft for review · 2026-12-09
 
 | Topic | Decision |
 |---|---|
-| Data source | **Local logs only.** No OAuth, no Keychain, no network calls to providers. This avoids CodexBar's "Claude OAuth token expired" class of bugs entirely. |
+| Data source | **Local logs only** for usage. No OAuth, no network calls to providers. The one exception is the opt-in subscription-quota ring (§9.7), which borrows Claude Code's Keychain token read-only and never refreshes it, so it can't cause CodexBar's "Claude OAuth token expired" class of bugs. |
 | History | Events are kept **forever**, even after the tool deletes its logs (Claude Code deletes transcripts after `cleanupPeriodDays`, default 30). We never ask the user to change that setting. Codex `.jsonl.zst` archives are read so history goes back to the first Codex session (May 2026 on this machine). |
 | Archive | History must survive losing the Mac. The local DB is a **working copy**; the durable copy is the **archive** (§4.1), written to a user-chosen destination. Default and preferred: **iCloud Drive**. Also: any folder; later: a web service. Each Mac writes only its own files, and a chat moved between Macs counts once. |
 | Core | Our own lean Rust crates. Parsing, dedupe and pricing rules are **ported from tokscale** (MIT, with attribution) rather than depending on `tokscale-core`. |
@@ -334,7 +334,7 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
 ## 9. macOS app
 
 ### 9.1 Menu bar
-- **Icon:** an `NSStatusItem` with a monochrome template ring about 16pt across, tinted by the system like other menu bar icons.
+- **Icon:** an `NSStatusItem` with a monochrome template ring about 16pt across, tinted by the system like other menu bar icons. Settings › Menu bar › "Ring shows" picks what it measures: **Today's activity** (default, below) or **Subscription usage** (§9.7).
   - A faint track and a solid arc from 12 o'clock showing today's fill from 0 to 100%. At 100% the ring is closed.
   - Over 100%, the ring stays closed and a solid dot appears in the center. The menu bar ring doesn't lap; the in-app rings keep the colored, lapping style.
 - **Redraw triggers:** after each ingest, and once a minute (time-of-day mode and day rollover).
@@ -374,6 +374,7 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
 - **Archive notices** (replace the earlier Claude retention tip): see §9.6.
 
 ### 9.4 Settings
+- Menu bar ring: Today's activity / Subscription usage, with each provider's quota windows and Check Now (§9.7)
 - Day rollover hour (0–23, default 4)
 - Archive destination and status (see §9.6)
 - Sources: enable, disable or rename each (see §9.5)
@@ -408,6 +409,18 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
 
 ---
 
+### 9.7 Subscription quota
+In **Subscription usage** mode the menu bar ring shows the fullest quota window across subscriptions (0–100%; the center dot means a limit was reached). The tooltip lists every window, fullest first, with its reset time. Nothing is checked in the default mode.
+
+- **Codex:** local files only. Codex writes `payload.rate_limits` (`primary`/`secondary`: `used_percent`, `window_minutes`, `resets_at`) on `token_count` lines; the app reads the newest such line from the most recent `$CODEX_HOME/sessions` rollouts, scanning backwards from the end of each file.
+- **Claude:** Claude Code doesn't log quota, so the app calls `GET https://api.anthropic.com/api/oauth/usage` (undocumented; parsed leniently: the `limits` array, else `five_hour`/`seven_day*`) with Claude Code's own OAuth access token. To avoid the expired-token bug:
+  - The token is read from the `Claude Code-credentials` Keychain item through `/usr/bin/security` on **every** check, never cached, so Claude Code's own refreshes are picked up. Going through `security` means macOS's access prompt, if any, is answered once rather than per app build.
+  - The app **never refreshes** the token (the refresh token is single-use; refreshing would sign Claude Code out).
+  - An expired token (by `expiresAt`) is never sent; a 401/403 is treated the same way: "updates after Claude Code next runs", not an error.
+  - The last good numbers are kept in `UserDefaults` and shown with their age. Any window whose `resets_at` has passed counts as 0%.
+- Checks run every 5 minutes while the mode is on (15 after a failure), on wake, and from Settings › Check Now.
+- Known gap: while Claude Code's token is expired (Claude Code hasn't run for a few hours), usage elsewhere (claude.ai, the desktop app) isn't seen until Claude Code runs again.
+
 ## 10. Testing and validation
 
 - **Fixtures:** scrubbed real samples per source covering:
@@ -437,4 +450,3 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
 - Intel (x86_64) build: skipped for now.
 - iCloud: a plain iCloud Drive folder is used because it needs no entitlement. If the app is ever signed and distributed, switch to an app ubiquity container (`iCloud.com.kurtbuilds.AgentBar`).
 - Web-service archive: hosting, auth and encryption design.
-- Live quota (5h/weekly %) is a possible v2. It would read Keychain or auth files read-only and never refresh tokens.

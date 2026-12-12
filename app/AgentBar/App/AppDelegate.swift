@@ -50,7 +50,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // Mock data, or nothing at all if the database couldn't be opened.
             let scenario = mockRequested ? MockScenario.fromEnvironment() : .empty
             let iCloud = ICloudDriveCheck.fromEnvironment(fallback: scenario.iCloudCheck)
-            model = AppModel(provider: MockUsageProvider(scenario: scenario, iCloud: iCloud), iCloud: iCloud)
+            model = AppModel(
+                provider: MockUsageProvider(scenario: scenario, iCloud: iCloud), iCloud: iCloud,
+                quota: mockRequested ? .mock() : nil)
         }
         super.init()
         if let openError { model.reportError("Couldn't open the AgentBar database: \(openError)") }
@@ -230,6 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func systemDidWake(_ note: Notification) {
         Task { await model.refresh() }
+        if model.quota.isActive { Task { await model.quota.check() } }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -251,7 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.toolTip = "AgentBar"
     }
 
-    /// Re-renders the ring and tooltip whenever the gauge changes.
+    /// Re-renders the ring and tooltip whenever the gauge, quota or indicator mode changes.
     private func observeGauge() {
         withObservationTracking {
             updateStatusItem()
@@ -262,10 +265,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
-        let gauge = model.gauge
-        button.image = MenuBarIcon.image(fill: gauge?.fill ?? 0)
-        button.toolTip = GaugeText.tooltip(gauge)
-        button.setAccessibilityLabel("AgentBar: " + GaugeText.tooltip(gauge))
+        let tooltip: String
+        switch model.menuBarIndicator {
+        case .activity:
+            let gauge = model.gauge
+            button.image = MenuBarIcon.image(fill: gauge?.fill ?? 0)
+            tooltip = GaugeText.tooltip(gauge)
+        case .subscription:
+            let snapshot = model.quota.snapshot
+            // Read the minute so a window whose reset passes redraws as empty (minuteTick).
+            let now = model.minute
+            button.image = MenuBarIcon.quotaImage(snapshot.fullest(at: now))
+            tooltip = QuotaText.tooltip(snapshot, now: now)
+        }
+        button.toolTip = tooltip
+        button.setAccessibilityLabel("AgentBar: " + tooltip)
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {

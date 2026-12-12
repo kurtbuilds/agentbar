@@ -110,6 +110,20 @@ final class AppModel {
         }
     }
 
+    /// What the menu bar ring shows. Subscription mode turns on the quota checks.
+    var menuBarIndicator: MenuBarIndicator {
+        didSet {
+            defaults.set(menuBarIndicator.rawValue, forKey: Keys.menuBarIndicator)
+            quota.setActive(menuBarIndicator == .subscription)
+        }
+    }
+
+    /// The time as of the last minute tick, so time-dependent views (quota resets) redraw.
+    private(set) var minute = Date()
+
+    /// Subscription quota (Claude, Codex), checked only while the menu bar shows it.
+    @ObservationIgnored let quota: QuotaMonitor
+
     var heatmapSpan: HeatmapSpan = .trailing365 {
         didSet { syncDashboard() }
     }
@@ -158,6 +172,7 @@ final class AppModel {
         static let range = "usageRange"
         static let weeklyAllHistory = "weeklyAllHistory"
         static let dismissedNotices = "dismissedArchiveNotices"
+        static let menuBarIndicator = "menuBarIndicator"
     }
 
     @ObservationIgnored private let defaults: UserDefaults
@@ -179,7 +194,7 @@ final class AppModel {
 
     init(
         provider: any UsageProvider, defaults: UserDefaults = .standard, loginItem: LoginItemController? = nil,
-        iCloud: ICloudDriveCheck = .system
+        iCloud: ICloudDriveCheck = .system, quota: QuotaMonitor? = nil
     ) {
         self.provider = provider
         self.defaults = defaults
@@ -193,6 +208,8 @@ final class AppModel {
         self.unit = defaults.string(forKey: Keys.unit).flatMap(DisplayUnit.init(rawValue:)) ?? .cost
         self.range = defaults.string(forKey: Keys.range).flatMap(UsageRange.init(rawValue:)) ?? .threeMonths
         self.weeklyAllHistory = defaults.bool(forKey: Keys.weeklyAllHistory)
+        self.menuBarIndicator = defaults.string(forKey: Keys.menuBarIndicator).flatMap(MenuBarIndicator.init(rawValue:)) ?? .activity
+        self.quota = quota ?? QuotaMonitor(defaults: defaults)
         // Debug: `-AgentBarSelect codex` preselects a sidebar row (for screenshots).
         if let id = defaults.string(forKey: "AgentBarSelect").flatMap(SourceID.init(rawValue:)) {
             self.selection = .source(id)
@@ -221,6 +238,7 @@ final class AppModel {
     /// Launch: show stored data right away, then ingest (unless onboarding still has to pick
     /// sources; nothing is ingested before the user continues).
     func start(ingest: Bool = true) async {
+        quota.setActive(menuBarIndicator == .subscription)
         await loadSettings()
         showOnboarding = !settings.onboardingCompleted && !defaults.bool(forKey: "AgentBarSkipOnboarding")
         // Push once after the first ingest in case an earlier run quit with history unsent (the
@@ -270,6 +288,7 @@ final class AppModel {
     /// The minute timer: reloads the gauge (time-of-day mode advances), and everything if the
     /// logical day rolled over.
     func minuteTick() async {
+        minute = Date()
         await reloadGauge(detectDayChange: true)
     }
 
