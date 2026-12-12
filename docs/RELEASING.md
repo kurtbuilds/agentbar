@@ -52,6 +52,17 @@ NOTARY_PROFILE=agentbar scripts/package-app.sh --identity "Developer ID Applicat
 
 The repository must be **public**: Sparkle and Homebrew download releases without logging in.
 
+With the Developer ID certificate (`.cer` plus the private key its signing request came
+from) and the App Store Connect API key (`.p8`) in hand, one command stores all six secrets
+without printing any, and imports the certificate into the login Keychain for local signing:
+
+```sh
+scripts/set-release-secrets.sh developer-id.cer developer-id.key AuthKey_XXXXXXXXXX.p8 <issuer-id>
+```
+
+AgentBar is signed by **Exec Intelligence, Inc.** (team `559LGFZ96Q`); the API key is
+`AgentBar notarization` (Developer role) in that team's App Store Connect.
+
 The workflow needs six repository secrets (**Settings → Secrets and variables → Actions**, or
 `gh secret set`):
 
