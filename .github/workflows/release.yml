@@ -76,12 +76,17 @@ jobs:
           NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 }}
           NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
           NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+          # Developer ID provisioning profile with iCloud (CloudKit) and push, base64.
+          PROVISIONING_PROFILE: ${{ secrets.MACOS_PROVISIONING_PROFILE }}
         run: |
           export NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
           printf '%s\n' "$NOTARY_KEY" > "$NOTARY_KEY_PATH"
+          profile="$RUNNER_TEMP/AgentBar.provisionprofile"
+          [[ -n "$PROVISIONING_PROFILE" ]] || { echo "::error::MACOS_PROVISIONING_PROFILE is not set (docs/RELEASING.md)"; exit 1; }
+          printf '%s' "$PROVISIONING_PROFILE" | base64 --decode > "$profile"
           scripts/package-app.sh --version "$VERSION" --updates \
-            --identity "$SIGNING_IDENTITY" --notarize
-          rm "$NOTARY_KEY_PATH"
+            --identity "$SIGNING_IDENTITY" --profile "$profile" --notarize
+          rm "$NOTARY_KEY_PATH" "$profile"
 
       - name: Sign the update and write the appcast
         env:

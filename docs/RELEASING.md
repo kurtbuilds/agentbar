@@ -11,7 +11,8 @@ The tag starts [the Release workflow](../.github/workflows/release.yml), which:
 
 1. builds the app and the `agentbar` CLI (the CLI ships inside the app, in
    `Contents/Helpers/agentbar`);
-2. signs both with the Developer ID certificate, notarizes and staples;
+2. signs both with the Developer ID certificate, embeds the Developer ID provisioning profile
+   and signs the app with the iCloud entitlements (production), notarizes and staples;
 3. signs the zip for Sparkle and writes `appcast.xml`;
 4. publishes a GitHub Release with `AgentBar-0.2.0.zip` and `appcast.xml`;
 5. sets the new version and checksum in `Casks/agentbar.rb` and pushes that to `main`.
@@ -48,7 +49,15 @@ To try a fully signed and notarized build without CI, store notary credentials o
 (`xcrun notarytool store-credentials agentbar`), then:
 
 ```sh
-NOTARY_PROFILE=agentbar scripts/package-app.sh --identity "Developer ID Application: <Name> (<TEAM>)" --notarize
+NOTARY_PROFILE=agentbar scripts/package-app.sh --identity "Developer ID Application: <Name> (<TEAM>)" \
+  --profile AgentBar_Developer_ID.provisionprofile --notarize
+```
+
+Check the result carries the iCloud entitlements:
+
+```sh
+codesign -d --entitlements - dist/AgentBar.app
+codesign --verify --deep --strict dist/AgentBar.app
 ```
 
 ## One-time setup
@@ -66,7 +75,9 @@ scripts/set-release-secrets.sh developer-id.cer developer-id.key AuthKey_XXXXXXX
 AgentBar is signed by **Exec Intelligence, Inc.** (team `559LGFZ96Q`); the API key is
 `AgentBar notarization` (Developer role) in that team's App Store Connect.
 
-The workflow needs six repository secrets (**Settings → Secrets and variables → Actions**, or
+Add the provisioning profile secret yourself (see [iCloud sync](#icloud-sync-cloudkit)).
+
+The workflow needs seven repository secrets (**Settings → Secrets and variables → Actions**, or
 `gh secret set`):
 
 | Secret | What |
@@ -77,6 +88,7 @@ The workflow needs six repository secrets (**Settings → Secrets and variables 
 | `NOTARY_KEY_ID` | That key's ID |
 | `NOTARY_ISSUER_ID` | The issuer ID shown above the keys list |
 | `SPARKLE_PRIVATE_KEY` | Sparkle's EdDSA private key |
+| `MACOS_PROVISIONING_PROFILE` | Developer ID provisioning profile with iCloud and push, base64 |
 
 ### Developer ID certificate
 
@@ -104,6 +116,47 @@ The workflow needs six repository secrets (**Settings → Secrets and variables 
    gh secret set NOTARY_KEY_ID      # e.g. XXXXXXXXXX
    gh secret set NOTARY_ISSUER_ID   # the UUID above the keys list
    ```
+
+### iCloud sync (CloudKit)
+
+Usage syncs between Macs through CloudKit (container `iCloud.com.kurtbuilds.AgentBar`). The
+iCloud entitlement is restricted: a Developer ID build has it only with a Developer ID
+provisioning profile embedded, and without it the app runs without sync, silently.
+`scripts/package-app.sh --profile` embeds the profile as `Contents/embedded.provisionprofile`
+and signs the app with `app/AgentBar/AgentBar.entitlements` switched to production
+(`aps-environment` = `production`, `icloud-container-environment` = `Production`). It refuses
+a profile that isn't Developer ID, is for another bundle ID, lacks the container or production
+push, or has expired. Local builds (`just run`, Xcode) keep using automatic signing and the
+Development environment.
+
+In the [developer portal](https://developer.apple.com/account/resources), team `559LGFZ96Q`:
+
+1. **Identifiers** → App ID `com.kurtbuilds.AgentBar` (it exists: Xcode's automatic signing
+   made it). Check **iCloud** is on with **CloudKit**, the container
+   `iCloud.com.kurtbuilds.AgentBar` is assigned, and **Push Notifications** is on.
+2. **Profiles** → **+** → Distribution → **Developer ID** → App ID `com.kurtbuilds.AgentBar` →
+   the Developer ID Application certificate the workflow signs with → name it
+   `AgentBar Developer ID` → download `AgentBar_Developer_ID.provisionprofile`.
+3. Store it:
+
+   ```sh
+   base64 -i AgentBar_Developer_ID.provisionprofile | gh secret set MACOS_PROVISIONING_PROFILE
+   ```
+
+Regenerate the profile and store it again when it expires, when the certificate is renewed,
+or after changing the App ID's capabilities: packaging fails on an expired profile.
+
+The bundle ID must stay `com.kurtbuilds.AgentBar` for signed builds: the profile names that
+App ID. `--bundle-id` (used by `just test-update`, ad-hoc and without a profile) can't take a
+profile; packaging refuses a profile for another App ID.
+
+**Before each release that changes the record types or fields CloudKit uses**, and before the
+first release with sync: in the [CloudKit Console](https://icloud.developer.apple.com/) →
+`iCloud.com.kurtbuilds.AgentBar` → **Schema** → **Deploy Schema Changes…** from Development to
+Production. Released builds use the Production environment, which starts with no schema;
+records the Development schema has and Production lacks fail to save. Run a local build once
+first so Development has every record type and field (CloudKit creates them there on first
+save). Sync reads zone changes, not queries, so no indexes are needed.
 
 ### Sparkle key
 

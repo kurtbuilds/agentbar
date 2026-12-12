@@ -7,6 +7,11 @@
 #     --build N         CFBundleVersion; must grow with every release, since Sparkle
 #                       compares it (default: commit count of HEAD)
 #     --identity ID     codesign identity (default "-": ad-hoc, for local testing)
+#     --profile FILE    Developer ID provisioning profile (.provisionprofile) for iCloud sync:
+#                       embedded as Contents/embedded.provisionprofile, and the app is signed
+#                       with AgentBar.entitlements set for production. Needs --identity;
+#                       required with --notarize. Without it the app has no iCloud entitlement
+#                       and runs without sync.
 #     --updates         turn on Sparkle (AGENTBAR_UPDATES=YES); release builds only
 #     --bundle-id ID    another bundle identifier (scripts/test-update.sh uses one, so its
 #                       builds keep their own settings, apart from the real app's)
@@ -28,6 +33,9 @@ updates=NO
 notarize=false
 bundle_id=com.kurtbuilds.AgentBar
 dist=dist
+profile=""
+team=559LGFZ96Q
+icloud_container=iCloud.com.kurtbuilds.AgentBar
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version) version="$2"; shift 2 ;;
@@ -37,6 +45,7 @@ while [[ $# -gt 0 ]]; do
     --notarize) notarize=true; shift ;;
     --bundle-id) bundle_id="$2"; shift 2 ;;
     --out) dist="$2"; shift 2 ;;
+    --profile) profile="$2"; shift 2 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -46,11 +55,49 @@ fi
 if $notarize && [[ "$identity" == "-" ]]; then
   echo "--notarize needs a Developer ID --identity" >&2; exit 2
 fi
+if $notarize && [[ -z "$profile" ]]; then
+  echo "--notarize needs --profile: without it the release has no iCloud sync" >&2; exit 2
+fi
+if [[ -n "$profile" && "$identity" == "-" ]]; then
+  echo "--profile needs a Developer ID --identity" >&2; exit 2
+fi
 
 target=aarch64-apple-darwin
 derived=app/build
 app="$dist/AgentBar.app"
 zip="$dist/AgentBar-$version.zip"
+entitlements="$derived/release.entitlements"
+
+# The profile must be a Developer ID one for this team and bundle ID that grants the iCloud
+# container and production push; otherwise macOS refuses to launch the signed app.
+if [[ -n "$profile" ]]; then
+  mkdir -p "$derived"
+  profile_plist="$derived/profile.plist"
+  security cms -D -i "$profile" > "$profile_plist" 2>/dev/null \
+    || { echo "can't read provisioning profile $profile" >&2; exit 1; }
+  pb() { /usr/libexec/PlistBuddy -c "Print $1" "$profile_plist" 2>/dev/null; }
+  fail() { echo "provisioning profile $profile: $1" >&2; exit 1; }
+  [[ "$(pb :ProvisionsAllDevices)" == true ]] \
+    || fail "not a Developer ID profile (it lists devices)"
+  [[ "$(pb ":Entitlements:com.apple.application-identifier")" == "$team.$bundle_id" ]] \
+    || fail "is for $(pb ":Entitlements:com.apple.application-identifier"), not $team.$bundle_id"
+  pb ":Entitlements:com.apple.developer.icloud-container-identifiers" | grep -qx " *$icloud_container" \
+    || fail "doesn't grant the iCloud container $icloud_container"
+  [[ "$(pb ":Entitlements:com.apple.developer.aps-environment")" == production ]] \
+    || fail "doesn't grant production push notifications"
+  if [[ "$(/bin/date -j -f '%a %b %d %T %Z %Y' "$(pb :ExpirationDate)" +%s 2>/dev/null || echo 0)" -lt "$(/bin/date +%s)" ]]; then
+    fail "expired on $(pb :ExpirationDate)"
+  fi
+
+  # Development entitlements (what Xcode signs local builds with), switched to production,
+  # plus the identifiers the profile is matched against.
+  cp app/AgentBar/AgentBar.entitlements "$entitlements"
+  pe() { /usr/libexec/PlistBuddy -c "$1" "$entitlements" >/dev/null; }
+  pe "Set :com.apple.developer.aps-environment production"
+  pe "Add :com.apple.developer.icloud-container-environment string Production"
+  pe "Add :com.apple.application-identifier string $team.$bundle_id"
+  pe "Add :com.apple.developer.team-identifier string $team"
+fi
 
 echo "==> Rust core and CLI"
 scripts/build-xcframework.sh release
@@ -71,6 +118,7 @@ mkdir -p "$dist"
 ditto "$derived/Build/Products/Release/AgentBar.app" "$app"
 mkdir -p "$app/Contents/Helpers"
 cp "$cli" "$app/Contents/Helpers/agentbar"
+[[ -n "$profile" ]] && cp "$profile" "$app/Contents/embedded.provisionprofile"
 
 echo "==> Signing as $identity"
 sign=(codesign --force --sign "$identity")
@@ -87,7 +135,12 @@ sparkle="$app/Contents/Frameworks/Sparkle.framework"
 "${sign[@]}" "$sparkle/Versions/B/Updater.app"
 "${sign[@]}" "$sparkle"
 "${sign[@]}" --identifier com.kurtbuilds.agentbar-cli "$app/Contents/Helpers/agentbar"
-"${sign[@]}" "$app"
+if [[ -n "$profile" ]]; then
+  "${sign[@]}" --entitlements "$entitlements" "$app"
+else
+  [[ "$identity" != "-" ]] && echo "warning: no --profile, so this build has no iCloud sync" >&2
+  "${sign[@]}" "$app"
+fi
 codesign --verify --deep --strict "$app"
 
 ditto -c -k --keepParent "$app" "$zip"
