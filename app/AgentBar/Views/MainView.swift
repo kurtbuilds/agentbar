@@ -65,18 +65,6 @@ struct MainToolbar: ToolbarContent {
             .help("Show estimated API cost or tokens everywhere")
         }
         ToolbarItem(placement: .primaryAction) {
-            Menu {
-                Picker("Range", selection: $model.range) {
-                    ForEach(UsageRange.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.inline)
-            } label: {
-                Label(model.range.title, systemImage: "calendar")
-                    .labelStyle(.titleAndIcon)
-            }
-            .help("Range for the day-of-week chart and projects")
-        }
-        ToolbarItem(placement: .primaryAction) {
             Button {
                 Task { await model.refresh() }
             } label: {
