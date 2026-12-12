@@ -18,6 +18,7 @@ use crate::ingest::valid_event_ts;
 use crate::model::{SourceKind, TokenBreakdown, UsageEvent};
 use crate::pricing::Pricing;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::HashSet;
 use std::path::Path;
 
 /// Version of the snapshot file layout written by [`Store::export_month`].
@@ -162,6 +163,20 @@ pub struct Snapshot {
     /// Rows not imported: unknown source (written by a newer AgentBar) or an
     /// implausible timestamp.
     pub skipped: u64,
+    /// `(source_id, dedup_key)` of the skipped rows. They are still in the
+    /// snapshot, so a row with one of these keys is not reclaimed.
+    pub skipped_keys: Vec<(String, String)>,
+}
+
+/// Outcome of [`Store::import_snapshot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SnapshotImport {
+    /// Rows inserted or changed by the merge.
+    pub upserted: u64,
+    /// Rows this machine had handed to the snapshot's machine and took back
+    /// because the snapshot no longer holds them (see
+    /// [`Store::import_snapshot`]).
+    pub reclaimed: u64,
 }
 
 fn corrupt(msg: impl Into<String>) -> StoreError {
@@ -209,16 +224,19 @@ pub fn read_snapshot(path: &Path, machine_id: &str, month: &str, now_ms: i64) ->
         month: month.to_string(),
         events: Vec::new(),
         skipped: 0,
+        skipped_keys: Vec::new(),
     };
     let mut stmt = conn.prepare(&format!("SELECT {SNAPSHOT_COLUMNS} FROM usage_event"))?;
     let mut rows = stmt.query([])?;
     let mut seen = 0u64;
     while let Some(r) = rows.next()? {
         seen += 1;
-        let source = SourceKind::from_id(&r.get::<_, String>(0)?);
+        let source_id: String = r.get(0)?;
+        let source = SourceKind::from_id(&source_id);
         let ts_ms: i64 = r.get(2)?;
         let Some(source) = source.filter(|_| valid_event_ts(ts_ms, now_ms)) else {
             snap.skipped += 1;
+            snap.skipped_keys.push((source_id, r.get(1)?));
             continue;
         };
         snap.events.push(EventRecord {
@@ -295,23 +313,80 @@ impl Store {
     /// Merge a snapshot's rows into the store (the normal merge rules, with
     /// the snapshot's machine as the claimed owner and no origin file) and
     /// record `file` as seen, in one transaction. New and changed rows are
-    /// priced with `pricing`. Returns the number of rows inserted or changed.
+    /// priced with `pricing`.
+    ///
+    /// A snapshot is the complete list of the rows its machine owns in that
+    /// month. A row stored here as owned by that machine in that month that
+    /// the snapshot no longer holds was dropped by it ("Delete stored data",
+    /// or handed to a machine with a smaller id): this machine takes it back
+    /// (`origin_machine = self`, which marks the month dirty), so it is
+    /// exported here until some other snapshot claims it again. Without that,
+    /// nobody would export the row and it could vanish from the archive.
     pub fn import_snapshot(
         &self,
         snap: &Snapshot,
         file: &ArchiveFile,
         pricing: &Pricing,
         now_ms: i64,
-    ) -> Result<u64> {
+    ) -> Result<SnapshotImport> {
         let origin = Origin {
             machine: Some(snap.machine_id.clone()),
             file: None,
         };
         let tx = self.conn.unchecked_transaction()?;
-        let changed = upsert_events_in(&tx, &snap.events, Some(pricing), &origin)?;
+        let upserted = upsert_events_in(&tx, &snap.events, Some(pricing), &origin)?;
+        let present: HashSet<(&str, &str)> = snap
+            .events
+            .iter()
+            .map(|e| (e.event.source.id(), e.event.dedup_key.as_str()))
+            .chain(
+                snap.skipped_keys
+                    .iter()
+                    .map(|(s, k)| (s.as_str(), k.as_str())),
+            )
+            .collect();
+        let reclaimed = reclaim_in(
+            &tx,
+            &self.machine_id,
+            &snap.machine_id,
+            &snap.month,
+            |s, k| present.contains(&(s, k)),
+        )?;
         record_archive_file(&tx, file, now_ms)?;
         tx.commit()?;
-        Ok(changed)
+        Ok(SnapshotImport {
+            upserted,
+            reclaimed,
+        })
+    }
+
+    /// Snapshots of other machines recorded by earlier pulls, by key.
+    pub fn others_archive_files(&self) -> Result<Vec<ArchiveFile>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT key, machine_id, month, size, modified_ms, error
+             FROM archive_file WHERE machine_id != ?1 ORDER BY key",
+        )?;
+        let rows = stmt.query_map([&self.machine_id], archive_file_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// `file` is gone from the archive: its machine no longer owns any row of
+    /// that month. Take back every row stored here as owned by that machine
+    /// in that month (as [`Store::import_snapshot`] does for rows missing
+    /// from a snapshot) and forget the file, so it is imported again should
+    /// it reappear. Returns the number of rows reclaimed.
+    pub fn forget_archive_file(&self, file: &ArchiveFile) -> Result<u64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let reclaimed = reclaim_in(
+            &tx,
+            &self.machine_id,
+            &file.machine_id,
+            &file.month,
+            |_, _| false,
+        )?;
+        tx.execute("DELETE FROM archive_file WHERE key = ?1", [&file.key])?;
+        tx.commit()?;
+        Ok(reclaimed)
     }
 
     /// Record `file` (typically with an `error`) without importing anything,
@@ -319,6 +394,36 @@ impl Store {
     pub fn record_archive_file(&self, file: &ArchiveFile, now_ms: i64) -> Result<()> {
         record_archive_file(&self.conn, file, now_ms)
     }
+}
+
+/// Set `origin_machine = self_id` on the rows of UTC `month` owned by
+/// `machine` for which `keep(source_id, dedup_key)` is false. Returns how many
+/// rows changed. The archive triggers mark the month dirty.
+fn reclaim_in(
+    conn: &Connection,
+    self_id: &str,
+    machine: &str,
+    month: &str,
+    keep: impl Fn(&str, &str) -> bool,
+) -> Result<u64> {
+    if machine == self_id {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT source_id, dedup_key FROM usage_event
+         WHERE origin_machine = ?1 AND {MONTH_OF_TS} = ?2"
+    ))?;
+    let owned: Vec<(String, String)> = stmt
+        .query_map(params![machine, month], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut update = conn.prepare_cached(
+        "UPDATE usage_event SET origin_machine = ?3 WHERE source_id = ?1 AND dedup_key = ?2",
+    )?;
+    let mut n = 0u64;
+    for (source, key) in owned.iter().filter(|(s, k)| !keep(s, k)) {
+        n += update.execute(params![source, key, self_id])? as u64;
+    }
+    Ok(n)
 }
 
 fn archive_file_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ArchiveFile> {
