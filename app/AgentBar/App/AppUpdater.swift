@@ -44,8 +44,8 @@ final class AppUpdater: NSObject {
 
 }
 
-// Sparkle calls its delegate on the main thread; `@preconcurrency` checks that at run time.
-extension AppUpdater: @preconcurrency SPUUpdaterDelegate {
+// Sparkle declares `SPUUpdaterDelegate` main-actor isolated (`NS_SWIFT_UI_ACTOR`), like this class.
+extension AppUpdater: SPUUpdaterDelegate {
     /// Sparkle downloaded an update and would install it at quit. Take over: install now if idle,
     /// otherwise when the last window closes. Quitting still installs it, as usual.
     func updater(
