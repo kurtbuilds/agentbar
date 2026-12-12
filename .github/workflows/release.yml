@@ -1,0 +1,124 @@
+name: Release
+# Pushing a tag vX.Y.Z (`just release X.Y.Z`) builds, signs and notarizes AgentBar, publishes
+# a GitHub Release with the zip and the Sparkle appcast, and points the Homebrew cask at it.
+# Secrets and one-time setup: docs/RELEASING.md.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-latest
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The build number is the commit count (scripts/package-app.sh).
+          fetch-depth: 0
+
+      - name: Check the tag matches the versions in the repo
+        run: |
+          version="${TAG#v}"
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          app=$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"/\1/p' app/project.yml | head -1)
+          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [[ "$app" != "$version" || "$cargo" != "$version" ]]; then
+            echo "::error::Tag $TAG, but project.yml says $app and Cargo.toml says $cargo. Release with 'just release $version'."
+            exit 1
+          fi
+
+      - name: Select newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.95"
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - run: brew install xcodegen
+
+      - name: Import the Developer ID certificate
+        env:
+          CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+        run: |
+          keychain="$RUNNER_TEMP/release.keychain-db"
+          password="$(uuidgen)"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          echo "$CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | awk '/Developer ID Application/ { print $2; exit }')
+          [[ -n "$identity" ]] || { echo "::error::No Developer ID Application identity in the certificate"; exit 1; }
+          echo "SIGNING_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Build, sign and notarize
+        env:
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY_P8 }}
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER_ID: ${{ secrets.NOTARY_ISSUER_ID }}
+        run: |
+          export NOTARY_KEY_PATH="$RUNNER_TEMP/notary.p8"
+          printf '%s\n' "$NOTARY_KEY" > "$NOTARY_KEY_PATH"
+          scripts/package-app.sh --version "$VERSION" --updates \
+            --identity "$SIGNING_IDENTITY" --notarize
+          rm "$NOTARY_KEY_PATH"
+
+      - name: Sign the update and write the appcast
+        env:
+          SPARKLE_PRIVATE_KEY: ${{ secrets.SPARKLE_PRIVATE_KEY }}
+        run: |
+          zip="dist/AgentBar-$VERSION.zip"
+          key="$RUNNER_TEMP/sparkle.key"
+          printf '%s' "$SPARKLE_PRIVATE_KEY" > "$key"
+          signature=$(app/build/SourcePackages/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file "$key" "$zip")
+          rm "$key"
+          plist=dist/AgentBar.app/Contents/Info.plist
+          scripts/write-appcast.sh --version "$VERSION" \
+            --build "$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$plist")" \
+            --signature "$signature" \
+            --url "https://github.com/${{ github.repository }}/releases/download/$TAG/AgentBar-$VERSION.zip" \
+            > dist/appcast.xml
+          cat dist/appcast.xml
+
+      # Publishing makes this the latest release, so its appcast.xml becomes the feed every
+      # installed copy checks (SUFeedURL).
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$TAG" "dist/AgentBar-$VERSION.zip" dist/appcast.xml \
+            --title "AgentBar $VERSION" --generate-notes --verify-tag
+
+      - name: Point the Homebrew cask at the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha=$(shasum -a 256 "dist/AgentBar-$VERSION.zip" | awk '{ print $1 }')
+          git fetch origin main
+          git checkout -B main origin/main
+          sed -i '' -e "s/^  version .*/  version \"$VERSION\"/" -e "s/^  sha256 .*/  sha256 \"$sha\"/" Casks/agentbar.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Cask: AgentBar $VERSION"
+          git push origin main
+
+      - name: Remove the signing keychain
+        if: always()
+        run: security delete-keychain "$RUNNER_TEMP/release.keychain-db" 2>/dev/null || true

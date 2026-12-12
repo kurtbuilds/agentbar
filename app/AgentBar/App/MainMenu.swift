@@ -8,6 +8,9 @@ enum MainMenu {
 
         let app = NSMenu(title: "AgentBar")
         app.addItem(withTitle: "About AgentBar", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        if AppUpdater.isEnabled {
+            app.addItem(withTitle: "Check for Updates…", action: #selector(AppUpdater.checkForUpdates(_:)), keyEquivalent: "").target = target.updater
+        }
         app.addItem(.separator())
         app.addItem(withTitle: "Settings…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ",").target = target
         app.addItem(.separator())

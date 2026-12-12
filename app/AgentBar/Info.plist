@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- YES only in release builds (the AGENTBAR_UPDATES build setting). See AppUpdater. -->
+	<key>AgentBarUpdates</key>
+	<string>$(AGENTBAR_UPDATES)</string>
+	<!-- Sparkle: every release uploads appcast.xml next to the zip, so the latest release's
+	     copy is always the current feed. -->
+	<key>SUFeedURL</key>
+	<string>https://github.com/kurtbuilds/agentbar/releases/latest/download/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>mlWZV3VeULIx3N6kw8Wcah42TvUDE8EZ5TQezK9HSDc=</string>
+	<!-- Check, download and install without asking: AppUpdater installs as soon as no
+	     AgentBar window is open. -->
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>21600</integer>
+</dict>
+</plist>

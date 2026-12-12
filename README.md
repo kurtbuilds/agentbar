@@ -11,6 +11,21 @@ no OAuth.
 
 See [SPEC.md](SPEC.md) for the design and [PLAN.md](PLAN.md) for the PR breakdown.
 
+## Install
+
+Requires macOS 26 on Apple silicon.
+
+```sh
+brew tap kurtbuilds/agentbar https://github.com/kurtbuilds/agentbar
+brew install --cask agentbar
+```
+
+This installs `AgentBar.app` and the `agentbar` CLI. Or download the zip from the
+[latest release](https://github.com/kurtbuilds/agentbar/releases/latest). AgentBar updates
+itself in the background.
+
+Maintainers: see [docs/RELEASING.md](docs/RELEASING.md).
+
 ## Development
 
 ```sh

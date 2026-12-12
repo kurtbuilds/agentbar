@@ -32,6 +32,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var priceTimer: Timer?
     private var archiveTimer: Timer?
     private let rustProvider: RustUsageProvider?
+    let updater = AppUpdater()
 
     override init() {
         // The real core by default; `-AgentBarMock <scenario>` (or AGENTBAR_MOCK) for fake data.
@@ -69,6 +70,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         model.openSettings = { [weak self] in self?.showSettings(nil) }
         model.loginItem.registerOnFirstLaunch()
         handleTerminationSignal()
+        updater.isBusy = { [weak self] in self?.hasOpenWindow(excluding: nil) ?? false }
+        updater.start()
 
         // Redraw once a minute: time-of-day mode advances, and a new logical day reloads everything.
         minuteTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
@@ -284,6 +287,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refresh.isEnabled = !model.isRefreshing
         menu.addItem(.separator())
         menu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
+        if AppUpdater.isEnabled {
+            menu.addItem(withTitle: "Check for Updates…", action: #selector(AppUpdater.checkForUpdates(_:)), keyEquivalent: "").target = updater
+        }
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quit AgentBar", action: #selector(quit(_:)), keyEquivalent: "q").target = self
         return menu
@@ -390,6 +396,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // (the same window may even have been reopened).
             guard let self, !self.hasOpenWindow(excluding: nil) else { return }
             NSApp.setActivationPolicy(.accessory)
+            self.updater.installIfIdle()
         }
     }
 
