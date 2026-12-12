@@ -13,7 +13,8 @@ machine's real logs. Only aggregates are recorded here.
 - AgentBar: a fresh temporary database,
   `agentbar --db <tmp> ingest`, then
   `agentbar --db <tmp> --no-ingest --rollover-hour 0 daily --source <s> --json`.
-  `--rollover-hour 0` makes days calendar days in local time, like tokscale.
+  `--rollover-hour 0` makes days calendar days in local time, like tokscale;
+  it overrides the rollover hour stored in the database for that run.
 - Compared every day both tools report through 2026-12-10 (today is
   excluded because sessions were still being written). For each source:
   days present in only one tool, days whose token total differs by more than

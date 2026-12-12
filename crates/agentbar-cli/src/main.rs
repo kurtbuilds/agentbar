@@ -31,10 +31,11 @@ struct Cli {
     /// IANA timezone for day boundaries [default: $TZ, else the system's]
     #[arg(long, global = true, value_name = "ZONE")]
     tz: Option<Tz>,
-    /// Local hour (0-23) at which a new day starts
-    #[arg(long, global = true, value_name = "HOUR", default_value_t = 4,
+    /// Local hour (0-23) at which a new day starts [default: the app's
+    /// setting in the database, else 4]
+    #[arg(long, global = true, value_name = "HOUR",
           value_parser = clap::value_parser!(u8).range(0..24))]
-    rollover_hour: u8,
+    rollover_hour: Option<u8>,
     /// Pretend the current time is this (RFC 3339 or unix ms); for tests
     #[arg(long, global = true, hide = true, value_parser = parse_timestamp)]
     now: Option<i64>,
@@ -263,8 +264,12 @@ fn run(cli: Cli, env: Env) -> Result<(), String> {
     if let Command::Archive { action } = command {
         return archive::run(&engine, &env, action);
     }
+    let boundary = engine
+        .store()
+        .day_boundary(timezone(cli.tz, &env), cli.rollover_hour)
+        .map_err(|e| e.to_string())?;
     let ctx = Ctx {
-        boundary: DayBoundary::new(timezone(cli.tz, &env), cli.rollover_hour),
+        boundary,
         now_ms: cli.now.unwrap_or_else(|| Utc::now().timestamp_millis()),
         style: Style::detect(),
         engine,

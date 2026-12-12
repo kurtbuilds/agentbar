@@ -314,6 +314,8 @@ Every query returns both `cost_usd` and the token breakdown, so the unit toggle 
 
 The CLI uses the same core and the same DB by default (`--db PATH`). It runs ingest first unless given `--no-ingest`.
 
+Days follow the app's day boundary: the rollover hour stored in the DB settings (the app's Settings, §9.4; 4 when unset) in the system time zone (`$TZ` if set). `--rollover-hour HOUR` and `--tz ZONE` override either for one run without changing the stored setting.
+
 | Command | Output |
 |---|---|
 | `agentbar` / `agentbar summary [--since --until --source]` | tokei-style table: source → model rows with input/output/reasoning/cache-read/cache-write/total tokens and $, plus totals |
