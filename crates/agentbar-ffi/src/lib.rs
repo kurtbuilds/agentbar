@@ -23,7 +23,7 @@ use agentbar_core::archive::{self, ArchiveError};
 use agentbar_core::settings::Settings;
 use agentbar_core::{
     ArchiveSink, DayBoundary, Engine, Env, FolderSink, GetOutcome, IngestError, MachineInfo,
-    ObjectMeta, Reader, SourceKind, SourceParser, Store, StoreError,
+    ObjectMeta, Reader, SourceKind, Store, StoreError,
 };
 use chrono_tz::Tz;
 use std::path::{Path, PathBuf};
@@ -148,17 +148,16 @@ pub struct AgentBarCore {
 }
 
 impl AgentBarCore {
-    /// [`AgentBarCore::open`] with explicit parsers and environment (tests).
+    /// [`AgentBarCore::open`] with an explicit environment (tests).
     pub fn open_with(
         db_path: &Path,
         time_zone: &str,
         app_version: &str,
-        parsers: impl Fn() -> Vec<Box<dyn SourceParser>>,
         env: Env,
     ) -> Result<AgentBarCore> {
         let tz = parse_tz(time_zone)?;
-        let writer = Engine::new(Store::open(db_path)?, parsers(), env.clone())?;
-        let light = Engine::new(Store::open(db_path)?, parsers(), env)?;
+        let writer = Engine::with_builtin_parsers(Store::open(db_path)?, env.clone())?;
+        let light = Engine::with_builtin_parsers(Store::open(db_path)?, env)?;
         let reader = writer.reader()?;
         Ok(AgentBarCore {
             writer: Mutex::new(writer),
@@ -180,7 +179,7 @@ impl AgentBarCore {
 
     fn boundary(&self) -> Result<DayBoundary> {
         let tz = *self.tz.read().unwrap_or_else(|e| e.into_inner());
-        Ok(self.reader.settings()?.day_boundary(tz))
+        Ok(self.reader.day_boundary(tz, None)?)
     }
 
     fn machine_info(&self) -> &MachineInfo {
@@ -258,7 +257,6 @@ impl AgentBarCore {
             Path::new(&db_path),
             &time_zone,
             &app_version,
-            agentbar_core::sources::all_parsers,
             Env::from_process(),
         )?;
         Ok(Arc::new(core))

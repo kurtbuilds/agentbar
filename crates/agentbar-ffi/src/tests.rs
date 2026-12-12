@@ -43,7 +43,6 @@ impl Fx {
             &dir.join("data/agentbar.sqlite"),
             "Europe/Berlin",
             "0.0.0-test",
-            agentbar_core::sources::all_parsers,
             env,
         )
         .unwrap()

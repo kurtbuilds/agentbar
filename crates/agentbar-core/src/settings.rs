@@ -107,11 +107,26 @@ impl Settings {
     pub fn day_boundary(&self, tz: Tz) -> DayBoundary {
         DayBoundary::new(tz, self.rollover_hour.min(23))
     }
+
+    /// The day boundary the app and the CLI both use: the stored rollover
+    /// hour (or `rollover_override`, e.g. the CLI's `--rollover-hour`) in
+    /// `tz`, the machine's time zone unless overridden.
+    pub fn day_boundary_with(&self, tz: Tz, rollover_override: Option<u8>) -> DayBoundary {
+        match rollover_override {
+            Some(h) => DayBoundary::new(tz, h.min(23)),
+            None => self.day_boundary(tz),
+        }
+    }
 }
 
 impl Store {
     pub fn settings(&self) -> Result<Settings> {
         Settings::load(|k| self.setting(k))
+    }
+
+    /// See [`Settings::day_boundary_with`].
+    pub fn day_boundary(&self, tz: Tz, rollover_override: Option<u8>) -> Result<DayBoundary> {
+        Ok(self.settings()?.day_boundary_with(tz, rollover_override))
     }
 }
 
@@ -120,11 +135,40 @@ impl Reader {
     pub fn settings(&self) -> Result<Settings> {
         Settings::load(|k| self.setting(k))
     }
+
+    /// See [`Settings::day_boundary_with`].
+    pub fn day_boundary(&self, tz: Tz, rollover_override: Option<u8>) -> Result<DayBoundary> {
+        Ok(self.settings()?.day_boundary_with(tz, rollover_override))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn day_boundary_from_setting_or_override() {
+        let store = Store::open_in_memory().unwrap();
+        let reader = store.reader().unwrap();
+        let tz: Tz = "Europe/Berlin".parse().unwrap();
+        assert_eq!(
+            store.day_boundary(tz, None).unwrap(),
+            DayBoundary::new(tz, DEFAULT_ROLLOVER_HOUR)
+        );
+        store.set_setting(keys::ROLLOVER_HOUR, "7").unwrap();
+        assert_eq!(
+            store.day_boundary(tz, None).unwrap(),
+            DayBoundary::new(tz, 7)
+        );
+        assert_eq!(
+            reader.day_boundary(tz, None).unwrap(),
+            DayBoundary::new(tz, 7)
+        );
+        assert_eq!(
+            store.day_boundary(tz, Some(0)).unwrap(),
+            DayBoundary::new(tz, 0)
+        );
+    }
 
     #[test]
     fn defaults_then_roundtrip() {
