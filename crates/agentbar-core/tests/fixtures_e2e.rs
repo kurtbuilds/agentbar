@@ -37,6 +37,7 @@ fn fixture_env(home: &Path) -> Env {
             var("GEMINI_CLI_HOME", "antigravity"),
         ]
         .into(),
+        ..Default::default()
     }
 }
 

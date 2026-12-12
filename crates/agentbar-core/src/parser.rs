@@ -13,6 +13,9 @@ use std::path::{Path, PathBuf};
 pub struct Env {
     pub home: PathBuf,
     pub vars: HashMap<String, String>,
+    /// Temporary directories; a session run under one of them counts as a
+    /// throwaway workspace, not a project.
+    pub temp_dirs: Vec<PathBuf>,
 }
 
 impl Env {
@@ -22,6 +25,7 @@ impl Env {
                 .map(PathBuf::from)
                 .unwrap_or_default(),
             vars: std::env::vars().collect(),
+            temp_dirs: default_temp_dirs(),
         }
     }
 
@@ -31,6 +35,28 @@ impl Env {
             .map(String::as_str)
             .filter(|v| !v.is_empty())
     }
+}
+
+/// `/tmp`, macOS's per-user `/var/folders`, their `/private` spellings, and
+/// `$TMPDIR` if it is elsewhere.
+fn default_temp_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = [
+        "/tmp",
+        "/private/tmp",
+        "/var/folders",
+        "/private/var/folders",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(t) = std::env::var_os("TMPDIR").map(PathBuf::from)
+        && t.is_absolute()
+        && t.parent().is_some()
+        && !dirs.iter().any(|d| t.starts_with(d))
+    {
+        dirs.push(t);
+    }
+    dirs
 }
 
 /// How a file changes over time; drives the engine's re-parse strategy.

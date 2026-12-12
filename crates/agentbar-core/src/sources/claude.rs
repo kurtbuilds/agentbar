@@ -397,6 +397,7 @@ mod tests {
         let env = Env {
             home: tmp.path().to_path_buf(),
             vars: [("CLAUDE_CONFIG_DIR".to_string(), "/a, /b ,".to_string())].into(),
+            ..Default::default()
         };
         let roots = ClaudeParser.roots(&env);
         assert_eq!(
@@ -424,6 +425,7 @@ mod tests {
             let env = Env {
                 home: tmp.path().to_path_buf(),
                 vars: [("CLAUDE_CONFIG_DIR".to_string(), dir.to_string())].into(),
+                ..Default::default()
             };
             let roots = ClaudeParser.roots(&env);
             assert_eq!(

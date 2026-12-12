@@ -38,6 +38,7 @@ impl Fx {
         let env = Env {
             home: dir.join("home"),
             vars: Default::default(),
+            ..Default::default()
         };
         AgentBarCore::open_with(
             &dir.join("data/agentbar.sqlite"),

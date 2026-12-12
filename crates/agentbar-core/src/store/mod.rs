@@ -506,6 +506,26 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Distinct cwds of rows this machine owns whose project is the cwd
+    /// itself (it resolved to no repository).
+    pub(crate) fn local_self_project_cwds(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT cwd FROM usage_event \
+             WHERE origin_machine = ?1 AND cwd IS NOT NULL AND cwd != '' AND project = cwd",
+        )?;
+        let rows = st.query_map(params![self.machine_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Distinct non-empty projects of all rows.
+    pub(crate) fn distinct_projects(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT project FROM usage_event WHERE project IS NOT NULL AND project != ''",
+        )?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Set the project of every row this machine owns, by cwd, in one
     /// transaction. Rows whose project is already right are left alone.
     pub(crate) fn set_local_projects(&self, projects: &[(String, String)]) -> Result<u64> {

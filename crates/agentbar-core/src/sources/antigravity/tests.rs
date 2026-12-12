@@ -140,6 +140,7 @@ fn roots_and_companions() {
     let env = Env {
         home: PathBuf::from("/h"),
         vars: HashMap::new(),
+        ..Default::default()
     };
     assert_eq!(
         AntigravityParser.roots(&env),

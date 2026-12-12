@@ -1131,3 +1131,196 @@ fn quick_detection_does_not_count_files() {
     assert_eq!(d[0].file_count(), 0);
     assert_eq!(e.detected_sources().unwrap()[0].file_count(), 1);
 }
+
+#[test]
+fn adopt_orphan_matches_removed_worktrees_to_known_repos() {
+    let fx = Fixture::new();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let home = fx.dir.path().join("home");
+    let invest = home.join("invest");
+    std::fs::create_dir_all(invest.join(".git")).unwrap();
+    let tool = home.join("tools/exec");
+    std::fs::create_dir_all(tool.join(".git")).unwrap();
+    // Two repositories named `dup`: ambiguous, never matched.
+    std::fs::create_dir_all(home.join("a/dup/.git")).unwrap();
+    std::fs::create_dir_all(home.join("b/dup/.git")).unwrap();
+    // A plain folder is not a repository.
+    std::fs::create_dir_all(home.join("notes")).unwrap();
+    let bare = home.join("mirror.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    let projects = [
+        s(&invest),
+        s(&tool),
+        s(&home.join("a/dup")),
+        s(&home.join("b/dup")),
+        s(&home.join("notes")),
+        s(&bare),
+        s(&home),
+        "/nonexistent/ghost".into(),
+    ];
+    let repos = RepoIndex::new(projects, &home);
+    let adopt = |p: &Path| adopt_orphan(&s(p), &home, &repos);
+
+    // Removed worktrees in the usual tool layouts, and subfolders of them.
+    assert_eq!(
+        adopt(&home.join(".codex/worktrees/deb1/invest")),
+        Some(s(&invest))
+    );
+    assert_eq!(
+        adopt(&home.join("conductor/workspaces/invest/madison")),
+        Some(s(&invest))
+    );
+    assert_eq!(
+        adopt(&home.join("worktree/invest/wsj/admin")),
+        Some(s(&invest))
+    );
+    // The shallowest component wins, so a subfolder named like another repo
+    // does not steal it.
+    assert_eq!(adopt(&home.join("worktree/invest/exec")), Some(s(&invest)));
+    // A path under another home (a renamed account), and a moved repo.
+    assert_eq!(
+        adopt(Path::new("/Users/someone/invest/.claude/worktrees/x")),
+        Some(s(&invest))
+    );
+    assert_eq!(adopt(&home.join("old/exec")), Some(s(&tool)));
+    // A bare repository by its name without `.git`.
+    assert_eq!(adopt(&home.join("wt/mirror/feature")), Some(s(&bare)));
+    // No match, ambiguous, not a repo, or the path exists.
+    assert_eq!(adopt(&home.join("backpack-v2")), None);
+    assert_eq!(adopt(&home.join("wt/dup/x")), None);
+    assert_eq!(adopt(&home.join("wt/notes/x")), None);
+    assert_eq!(adopt(&home.join("wt/ghost/x")), None);
+    assert_eq!(adopt(&home.join("notes")), None);
+}
+
+#[test]
+fn ingest_adopts_removed_worktrees_into_their_repo() {
+    let fx = Fixture::new();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let repo = fx.dir.path().join("myrepo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let gone_wt = fx.dir.path().join("worktrees/myrepo/feature");
+    let gone_other = fx.dir.path().join("worktrees/unrelated/feature");
+
+    // The removed worktree is ingested before any row of its repository
+    // exists; it is adopted at the end of the same run.
+    write(
+        &fx.file("a.jsonl"),
+        &format!(
+            "k1 1000 5 {}\nk2 1000 5 {}\nk3 1000 5 {}\n",
+            s(&gone_wt),
+            s(&repo),
+            s(&gone_other)
+        ),
+    );
+    let e = fx.engine();
+    e.ingest().unwrap();
+    let get = |k| e.store().get_event(SourceKind::Claude, k).unwrap().unwrap();
+    assert_eq!(get("k1").project, Some(s(&repo)));
+    assert_eq!(get("k1").cwd, Some(s(&gone_wt)));
+    assert_eq!(get("k2").project, Some(s(&repo)));
+    assert_eq!(get("k3").project, Some(s(&gone_other)));
+}
+
+#[test]
+fn throwaway_workspaces_resolve_to_shared_buckets() {
+    let fx = Fixture::new();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let home = fx.dir.path().join("home");
+    let chat = home.join("Documents/Codex/2026-10-12/design-a-backpack");
+    std::fs::create_dir_all(chat.join("work/.git")).unwrap();
+    let claude = home.join("Library/Application Support/Claude");
+    let scratch = claude.join("local-agent-mode-sessions/a/b/local_1/outputs");
+
+    assert_eq!(resolve_project(&s(&chat), &home), CODEX_CHATS_PROJECT);
+    // Even a repository inside a chat folder, and a removed chat folder.
+    assert_eq!(
+        resolve_project(&s(&chat.join("work")), &home),
+        CODEX_CHATS_PROJECT
+    );
+    assert_eq!(
+        resolve_project(&s(&home.join("Documents/Codex/gone/x")), &home),
+        CODEX_CHATS_PROJECT
+    );
+    assert_eq!(resolve_project(&s(&scratch), &home), CLAUDE_SCRATCH_PROJECT);
+    assert_eq!(
+        resolve_project(&s(&claude.join("scratch-workspaces/x")), &home),
+        CLAUDE_SCRATCH_PROJECT
+    );
+    // Not the Codex folder itself, a look-alike name, or without a home.
+    let codex = home.join("Documents/Codex");
+    assert_eq!(resolve_project(&s(&codex), &home), s(&codex));
+    let alike = home.join("Documents/Codex-notes");
+    assert_eq!(resolve_project(&s(&alike), &home), s(&alike));
+    assert_ne!(
+        resolve_project(&s(&chat), Path::new("")),
+        CODEX_CHATS_PROJECT
+    );
+}
+
+#[test]
+fn ingest_buckets_temp_dirs_and_reresolves_stored_rows() {
+    let fx = Fixture::new();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let home = fx.dir.path().join("home");
+    let tmp = fx.dir.path().join("tmp");
+    let in_tmp = tmp.join("test-123/work");
+    std::fs::create_dir_all(in_tmp.join(".git")).unwrap();
+    let chat = home.join("Documents/Codex/2026-10-12/chat");
+    let repo = fx.dir.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    write(
+        &fx.file("a.jsonl"),
+        &format!(
+            "k1 1000 5 {}\nk2 1000 5 {}\nk3 1000 5 {}\n",
+            s(&in_tmp),
+            s(&chat),
+            s(&repo)
+        ),
+    );
+    let parser = FakeParser {
+        kind: SourceKind::Claude,
+        version: 1,
+        roots: vec![fx.root()],
+        calls: fx.calls.clone(),
+    };
+    let e = Engine::new(
+        Store::open(fx.db_path()).unwrap(),
+        vec![Box::new(parser)],
+        Env {
+            home: home.clone(),
+            temp_dirs: vec![tmp.clone()],
+            ..Env::default()
+        },
+    )
+    .unwrap();
+    e.ingest().unwrap();
+    let get = |k| e.store().get_event(SourceKind::Claude, k).unwrap().unwrap();
+    assert_eq!(get("k1").project.as_deref(), Some(TEMP_PROJECT));
+    assert_eq!(get("k2").project.as_deref(), Some(CODEX_CHATS_PROJECT));
+    assert_eq!(get("k3").project, Some(s(&repo)));
+    assert_eq!(get("k1").cwd, Some(s(&in_tmp)));
+
+    // Rows stored under older rules (project = cwd) are moved into the
+    // buckets by the one-time re-resolve.
+    e.store()
+        .exec("UPDATE usage_event SET project = cwd", [])
+        .unwrap();
+    e.store().delete_meta_for_test(meta_keys::PROJECT_RESOLVER);
+    e.ingest().unwrap();
+    assert_eq!(get("k1").project.as_deref(), Some(TEMP_PROJECT));
+    assert_eq!(get("k2").project.as_deref(), Some(CODEX_CHATS_PROJECT));
+    assert_eq!(get("k3").project, Some(s(&repo)));
+}
+
+#[test]
+fn bucket_projects_are_never_repos_for_adoption() {
+    let repos = RepoIndex::new(
+        [TEMP_PROJECT.to_string(), CODEX_CHATS_PROJECT.to_string()],
+        Path::new("/h"),
+    );
+    assert_eq!(
+        adopt_orphan("/gone/(temp folders)/x", Path::new("/h"), &repos),
+        None
+    );
+}

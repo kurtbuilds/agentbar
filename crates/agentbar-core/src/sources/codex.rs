@@ -1101,6 +1101,7 @@ mod tests {
         let env = Env {
             home: PathBuf::from("/h"),
             vars: HashMap::new(),
+            ..Default::default()
         };
         assert_eq!(
             CodexParser.roots(&env),
@@ -1112,6 +1113,7 @@ mod tests {
         let env = Env {
             home: PathBuf::from("/h"),
             vars: [("CODEX_HOME".to_string(), "/c".to_string())].into(),
+            ..Default::default()
         };
         assert_eq!(CodexParser.roots(&env)[0], PathBuf::from("/c/sessions"));
 

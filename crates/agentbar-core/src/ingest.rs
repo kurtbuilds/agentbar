@@ -336,7 +336,33 @@ fn plan(
 /// Version of [`resolve_project`]'s rules. Stored in `meta` under
 /// [`meta_keys::PROJECT_RESOLVER`]; when it is behind, the next ingest
 /// re-resolves the project of every locally owned row from its stored cwd.
-pub const PROJECT_RESOLVER_VERSION: u32 = 2;
+pub const PROJECT_RESOLVER_VERSION: u32 = 3;
+
+/// Project for Codex desktop chats, each of which gets its own folder under
+/// `~/Documents/Codex/<date>/<slug>`.
+pub const CODEX_CHATS_PROJECT: &str = "(Codex chats)";
+/// Project for the Claude desktop app's own scratch and session folders
+/// under `~/Library/Application Support/Claude/`.
+pub const CLAUDE_SCRATCH_PROJECT: &str = "(Claude scratch)";
+/// Project for anything under one of [`Env::temp_dirs`].
+pub const TEMP_PROJECT: &str = "(temp folders)";
+
+/// The bucket for a cwd under `home` that is a throwaway workspace rather
+/// than a project: one shared project per kind, so they don't each become
+/// one. Temporary directories are bucketed by the engine, from
+/// [`Env::temp_dirs`].
+fn bucket(p: &Path, home: &Path) -> Option<&'static str> {
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    if p.starts_with(home.join("Documents/Codex")) && p != home.join("Documents/Codex") {
+        return Some(CODEX_CHATS_PROJECT);
+    }
+    if p.starts_with(home.join("Library/Application Support/Claude")) {
+        return Some(CLAUDE_SCRATCH_PROJECT);
+    }
+    None
+}
 
 /// Resolve a session's working directory to its project: the repository
 /// that contains it. That is the nearest ancestor (including itself) with a
@@ -345,13 +371,19 @@ pub const PROJECT_RESOLVER_VERSION: u32 = 2;
 /// every worktree of a repo counts as one project. A submodule stays its own
 /// project. A cwd that no longer exists (e.g. a removed worktree) resolves
 /// through its nearest surviving ancestor; one outside any repo is its own
-/// project.
+/// project. Throwaway workspaces under home (Codex chat folders, the Claude
+/// app's scratch folders) resolve to a shared bucket instead, see
+/// [`CODEX_CHATS_PROJECT`] and [`CLAUDE_SCRATCH_PROJECT`], even when they
+/// hold a repository.
 ///
 /// The search stops *below* `home`: `$HOME` itself is never a project root
 /// (a dotfiles repo at `~/.git` would otherwise claim every directory under
 /// home that is not in another repo). Pass an empty `home` to disable.
 pub fn resolve_project(cwd: &str, home: &Path) -> String {
     let p = Path::new(cwd);
+    if let Some(b) = bucket(p, home) {
+        return b.to_string();
+    }
     let in_home = !home.as_os_str().is_empty() && p.starts_with(home);
     p.ancestors()
         .take_while(|a| !in_home || (a.starts_with(home) && *a != home))
@@ -402,6 +434,77 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+/// Repositories that exist on this machine, by folder name, for
+/// [`adopt_orphan`]. A name shared by two repositories maps to none.
+pub(crate) struct RepoIndex {
+    by_name: HashMap<String, Option<String>>,
+}
+
+impl RepoIndex {
+    /// Index those of `projects` that are existing repositories (a `.git`
+    /// entry, or a bare `*.git` directory), never `home` itself.
+    pub(crate) fn new(projects: impl IntoIterator<Item = String>, home: &Path) -> Self {
+        let mut by_name: HashMap<String, Option<String>> = HashMap::new();
+        for project in projects {
+            let p = Path::new(&project);
+            if !p.is_absolute() || p == home || p.parent().is_none() {
+                continue;
+            }
+            let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let bare = name.ends_with(".git") && p.is_dir();
+            if !bare && p.join(".git").symlink_metadata().is_err() {
+                continue;
+            }
+            let name = name.strip_suffix(".git").unwrap_or(&name).to_string();
+            if name.is_empty() {
+                continue;
+            }
+            by_name
+                .entry(name)
+                .and_modify(|v| {
+                    if v.as_deref() != Some(project.as_str()) {
+                        *v = None;
+                    }
+                })
+                .or_insert_with(|| Some(project.clone()));
+        }
+        Self { by_name }
+    }
+
+    fn get(&self, name: &str) -> Option<&str> {
+        self.by_name.get(name)?.as_deref()
+    }
+}
+
+/// The project for a cwd that no longer exists and has no surviving
+/// repository above it, such as a removed worktree kept outside its
+/// repository (`~/.codex/worktrees/<id>/<repo>`,
+/// `~/conductor/workspaces/<repo>/<name>`, `~/worktree/<repo>/<name>`), or
+/// a repository that moved: the known repository whose folder name is the
+/// shallowest component of the path (below `home`, when under it). `None`
+/// when the cwd exists or no component names exactly one known repository.
+pub(crate) fn adopt_orphan(cwd: &str, home: &Path, repos: &RepoIndex) -> Option<String> {
+    let p = Path::new(cwd);
+    if p.symlink_metadata().is_ok() {
+        return None;
+    }
+    let rel = if !home.as_os_str().is_empty() {
+        p.strip_prefix(home).unwrap_or(p)
+    } else {
+        p
+    };
+    rel.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(n) => Some(n.to_string_lossy()),
+            _ => None,
+        })
+        .find_map(|name| repos.get(&name))
+        .filter(|repo| *repo != cwd)
+        .map(str::to_string)
 }
 
 /// Advisory, cross-process exclusive lock; released on drop.
@@ -700,6 +803,7 @@ impl Engine {
             }
             report.sources.push(sr);
         }
+        self.adopt_orphan_projects()?;
         report.events_repriced = self.store.reprice(&pricing)?;
         report.finished_ms = now_ms();
         self.record_scan(report.finished_ms)?;
@@ -785,10 +889,7 @@ impl Engine {
                         sr.invalid_timestamps += 1;
                         continue;
                     }
-                    let project = event
-                        .cwd
-                        .as_ref()
-                        .map(|cwd| ctx.project(cwd, &self.env.home));
+                    let project = event.cwd.as_ref().map(|cwd| ctx.project(cwd, &self.env));
                     records.push(EventRecord {
                         event,
                         project,
@@ -830,7 +931,7 @@ impl Engine {
         let projects: Vec<(String, String)> = cwds
             .into_iter()
             .map(|cwd| {
-                let project = ctx.project(&cwd, &self.env.home);
+                let project = ctx.project(&cwd, &self.env);
                 (cwd, project)
             })
             .collect();
@@ -839,6 +940,30 @@ impl Engine {
             meta_keys::PROJECT_RESOLVER,
             &PROJECT_RESOLVER_VERSION.to_string(),
         )
+    }
+
+    /// Give rows whose cwd no longer exists, and that resolved to no
+    /// repository (so their project is still the cwd itself), the project of
+    /// a known repository named in their path: see [`adopt_orphan`]. Runs on
+    /// every ingest, so rows are adopted as soon as their repository is seen.
+    /// Only locally owned rows are touched.
+    fn adopt_orphan_projects(&self) -> Result<(), StoreError> {
+        let orphans = self.store.local_self_project_cwds()?;
+        if orphans.is_empty() {
+            return Ok(());
+        }
+        let repos = RepoIndex::new(self.store.distinct_projects()?, &self.env.home);
+        let adopted: Vec<(String, String)> = orphans
+            .into_iter()
+            .filter_map(|cwd| {
+                let project = adopt_orphan(&cwd, &self.env.home, &repos)?;
+                Some((cwd, project))
+            })
+            .collect();
+        if !adopted.is_empty() {
+            self.store.set_local_projects(&adopted)?;
+        }
+        Ok(())
     }
 
     /// Record that an ingest finished at `finished_ms`, and a scan gap if
@@ -950,10 +1075,19 @@ struct FileCtx<'a> {
 }
 
 impl FileCtx<'_> {
-    fn project(&mut self, cwd: &str, home: &Path) -> String {
+    /// [`resolve_project`], except that a cwd under one of
+    /// [`Env::temp_dirs`] is [`TEMP_PROJECT`].
+    fn project(&mut self, cwd: &str, env: &Env) -> String {
         self.projects
             .entry(cwd.to_string())
-            .or_insert_with(|| resolve_project(cwd, home))
+            .or_insert_with(|| {
+                let p = Path::new(cwd);
+                if env.temp_dirs.iter().any(|t| p.starts_with(t)) {
+                    TEMP_PROJECT.to_string()
+                } else {
+                    resolve_project(cwd, &env.home)
+                }
+            })
             .clone()
     }
 }
