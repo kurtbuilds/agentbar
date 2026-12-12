@@ -70,6 +70,13 @@ final class QuotaMonitor {
 
     var isActive: Bool { loop != nil }
 
+    /// Checks now unless the periodic check is running or the last check is recent.
+    func checkIfStale() async {
+        guard !isActive else { return }
+        if let lastChecked, Date().timeIntervalSince(lastChecked) < Self.interval { return }
+        await check()
+    }
+
     /// Checks both providers now.
     func check() async {
         guard !isChecking else { return }

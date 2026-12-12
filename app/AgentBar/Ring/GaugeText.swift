@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 
 /// Human-readable descriptions of a `GaugeState`.
 enum GaugeText {
@@ -103,5 +103,55 @@ enum Fmt {
     /// Without the "tokens" suffix, for axes and tight layouts.
     static func short(_ v: Double, _ unit: DisplayUnit) -> String {
         unit == .cost ? usd(v) : tokens(v)
+    }
+}
+
+/// The agent rows of the status item's menu: the agent's name over one line with today's usage
+/// against its usual day, and its fullest subscription limit with the time until that resets.
+enum StatusMenuText {
+    /// e.g. "Today 83% of usual  ·  Limit 42% · resets in 2h 10m".
+    static func detail(gauge: GaugeState?, limit: QuotaWindow?, now: Date) -> String {
+        var parts = [today(gauge)]
+        if let limit { parts.append(self.limit(limit, now: now)) }
+        return parts.joined(separator: "  ·  ")
+    }
+
+    static func today(_ gauge: GaugeState?) -> String {
+        guard let gauge else { return "Today —" }
+        if gauge.mode == .timeOfDay { return "Today \(Fmt.short(gauge.today, gauge.unit)), no history yet" }
+        return "Today \(Fmt.percent(gauge.fill)) of usual"
+    }
+
+    static func limit(_ w: QuotaWindow, now: Date) -> String {
+        var text = "Limit \(Fmt.percent(w.fraction))"
+        if let reset = w.resetsAt { text += " · resets in \(countdown(to: reset, now: now))" }
+        return text
+    }
+
+    /// "45m", "2h 10m", "3d 4h".
+    static func countdown(to date: Date, now: Date) -> String {
+        let minutes = max(0, Int((date.timeIntervalSince(now) / 60).rounded(.up)))
+        let (d, h, m) = (minutes / 1440, minutes % 1440 / 60, minutes % 60)
+        if d > 0 { return h > 0 ? "\(d)d \(h)h" : "\(d)d" }
+        if h > 0 { return m > 0 ? "\(h)h \(m)m" : "\(h)h" }
+        return "\(m)m"
+    }
+
+    /// The full story for the row's tooltip.
+    static func tooltip(gauge: GaugeState?, limit: QuotaWindow?, now: Date) -> String {
+        var lines = [GaugeText.tooltip(gauge)]
+        if let limit { lines.append(QuotaText.line(limit, now: now, includeSource: false)) }
+        return lines.joined(separator: "\n")
+    }
+
+    @MainActor
+    static func title(name: String, detail: String) -> NSAttributedString {
+        let title = NSMutableAttributedString(
+            string: name + "\n", attributes: [.font: NSFont.menuFont(ofSize: 0)])
+        title.append(NSAttributedString(string: detail, attributes: [
+            .font: NSFont.menuFont(ofSize: NSFont.smallSystemFontSize),
+            .foregroundColor: NSColor.secondaryLabelColor,
+        ]))
+        return title
     }
 }

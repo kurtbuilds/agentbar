@@ -314,27 +314,79 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         button.setAccessibilityLabel("AgentBar: " + tooltip)
     }
 
-    /// Any click (left, right or Control-click) opens the menu, like other menu bar apps.
+    /// Left click opens the AgentBar window; right click (or Control-click) shows the menu.
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        let event = NSApp.currentEvent
+        let wantsMenu = event?.type == .rightMouseDown || event?.modifierFlags.contains(.control) == true
+        guard wantsMenu else { return showMainWindow(nil) }
         let menu = statusMenu()
+        menu.delegate = self
+        statusMenuOpen = menu
+        // Show the last numbers at once; fresh ones update the open menu as they arrive.
+        model.reloadSourceGauges()
+        Task { await model.quota.checkIfStale() }
+        observeStatusMenu()
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
+    /// The status item's menu while it is open.
+    private var statusMenuOpen: NSMenu?
+    private var agentItems: [SourceID: NSMenuItem] = [:]
+
     private func statusMenu() -> NSMenu {
         let menu = NSMenu()
+        menu.autoenablesItems = false
         menu.addItem(withTitle: "Open AgentBar", action: #selector(showMainWindow(_:)), keyEquivalent: "").target = self
-        let refresh = menu.addItem(withTitle: model.isRefreshing ? "Refreshing…" : "Refresh Now", action: #selector(refreshNow(_:)), keyEquivalent: "")
-        refresh.target = self
-        refresh.isEnabled = !model.isRefreshing
         menu.addItem(.separator())
-        menu.addItem(withTitle: "Settings…", action: #selector(showSettings(_:)), keyEquivalent: ",").target = self
-        if AppUpdater.isEnabled {
-            menu.addItem(withTitle: "Check for Updates…", action: #selector(AppUpdater.checkForUpdates(_:)), keyEquivalent: "").target = updater
+        agentItems = [:]
+        let sources = model.enabledSources
+        if sources.isEmpty {
+            let none = menu.addItem(withTitle: "No agents enabled", action: nil, keyEquivalent: "")
+            none.isEnabled = false
         }
+        for status in sources {
+            let item = NSMenuItem(title: status.displayName, action: #selector(openSource(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = status.source.rawValue
+            agentItems[status.source] = item
+            menu.addItem(item)
+        }
+        updateAgentItems()
         menu.addItem(.separator())
         // No ⌘Q shown here: ⌘Q only closes the windows (closeToMenuBar).
         menu.addItem(withTitle: "Quit AgentBar", action: #selector(quit(_:)), keyEquivalent: "").target = self
         return menu
+    }
+
+    /// Re-renders the agent rows whenever their gauges or the quota change while the menu is open.
+    private func observeStatusMenu() {
+        guard statusMenuOpen != nil else { return }
+        withObservationTracking {
+            updateAgentItems()
+        } onChange: { [weak self] in
+            Task { @MainActor in self?.observeStatusMenu() }
+        }
+    }
+
+    private func updateAgentItems() {
+        let now = Date()
+        let windows = model.quota.snapshot.windows(at: now)
+        let gauges = model.gaugeBySource
+        for (source, item) in agentItems {
+            let name = model.displayName(source)
+            let limit = windows.filter { $0.source == source }.max { $0.fraction < $1.fraction }
+            let detail = StatusMenuText.detail(gauge: gauges[source], limit: limit, now: now)
+            item.attributedTitle = StatusMenuText.title(name: name, detail: detail)
+            item.toolTip = StatusMenuText.tooltip(gauge: gauges[source], limit: limit, now: now)
+        }
+    }
+
+    /// An agent row: open the window with that agent selected.
+    @objc private func openSource(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let source = SourceID(rawValue: raw) {
+            model.selection = .source(source)
+        }
+        showMainWindow(nil)
     }
 
     // MARK: - Actions
@@ -457,5 +509,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         [mainWindow, settingsWindow, galleryWindow].compactMap { $0 }.contains {
             $0 !== excluded && ($0.isVisible || $0.isMiniaturized)
         }
+    }
+}
+
+extension AppDelegate: NSMenuDelegate {
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === statusMenuOpen else { return }
+        statusMenuOpen = nil
+        agentItems = [:]
     }
 }

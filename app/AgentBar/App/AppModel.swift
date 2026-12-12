@@ -386,6 +386,28 @@ final class AppModel {
         await task.value
     }
 
+    /// Each enabled source's gauge (today vs. its usual day), for the status item's menu.
+    /// Loaded on demand by `reloadSourceGauges()`; the last values stay until then. Sanitized.
+    private(set) var gaugeBySource: [SourceID: GaugeState] = [:]
+    @ObservationIgnored private var sourceGaugesTask: Task<Void, Never>?
+
+    /// Reloads `gaugeBySource` for the enabled sources in the current unit.
+    func reloadSourceGauges() {
+        sourceGaugesTask?.cancel()
+        let unit = self.unit
+        let ids = enabledSources.map(\.source)
+        let provider = self.provider
+        sourceGaugesTask = Task {
+            var gauges: [SourceID: GaugeState] = [:]
+            for id in ids {
+                guard let g = try? await provider.gauge(unit: unit, source: id).sanitized() else { continue }
+                gauges[id] = g
+            }
+            guard !Task.isCancelled, unit == self.unit else { return }
+            gaugeBySource = gauges
+        }
+    }
+
     /// Rescans the filesystem for onboarding.
     func detectSources() async -> [SourceStatus] {
         do { return try await provider.detectedSources() } catch {
