@@ -1,4 +1,4 @@
-//! Incremental ingest (SPEC.md §4 "Incremental ingest").
+//! Incremental ingest.
 //!
 //! The [`Engine`] is the **writer**: it walks every *enabled* source's roots,
 //! decides per file whether it must be parsed (and from where) using the
@@ -35,7 +35,7 @@ pub const MIN_EVENT_TS_MS: i64 = 1_420_070_400_000;
 pub const MAX_EVENT_FUTURE_MS: i64 = 2 * 86_400_000;
 
 /// An ingest that follows the previous one by at least this long records a
-/// scan gap (SPEC §4.1 "Health"): Claude Code may have deleted logs that
+/// scan gap: Claude Code may have deleted logs that
 /// AgentBar never read.
 pub const SCAN_GAP_MS: i64 = 25 * 86_400_000;
 
@@ -532,8 +532,7 @@ impl Engine {
     ///
     /// Rows whose log is gone, and rows with no origin log (imported from the
     /// archive, or stored before origins were recorded and not re-parsed
-    /// since), are kept: they cannot be re-derived (SPEC §4.1 "Rebuild
-    /// without loss"). A disabled source is left untouched.
+    /// since), are kept: they cannot be re-derived. A disabled source is left untouched.
     pub fn rebuild_source(&self, kind: SourceKind) -> Result<IngestReport, IngestError> {
         let _lock = self.lock(true)?;
         if self.store.is_enabled(kind)? {
@@ -551,7 +550,7 @@ impl Engine {
         })
     }
 
-    /// Delete every stored event and file cursor of `kind` (SPEC §9.5),
+    /// Delete every stored event and file cursor of `kind`,
     /// holding the ingest lock so a concurrent ingest cannot interleave.
     pub fn delete_source_data(&self, kind: SourceKind) -> Result<u64, IngestError> {
         let _lock = self.lock(true)?;

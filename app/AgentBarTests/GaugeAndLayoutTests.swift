@@ -46,7 +46,7 @@ struct SanitizingTests {
     }
 }
 
-@Suite("Mock gauge follows SPEC §6")
+@Suite("Mock gauge baseline rules")
 struct MockGaugeTests {
     @Test("Overall with a year of history uses weekday mode over same-weekday past days")
     func overallWeekdayMode() async throws {

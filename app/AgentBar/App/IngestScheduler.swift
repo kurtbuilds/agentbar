@@ -1,7 +1,7 @@
 import CoreServices
 import Foundation
 
-/// Decides when to ingest (SPEC §2): FSEvents on the enabled sources' log folders, debounced
+/// Decides when to ingest: FSEvents on the enabled sources' log folders, debounced
 /// by 2 s, plus a 5-minute fallback timer. The manual Refresh and wake-from-sleep call the
 /// model directly.
 ///

@@ -1,4 +1,4 @@
-//! Aggregation queries (SPEC.md §6) returning the [`crate::query`] structs.
+//! Aggregation queries returning the [`crate::query`] structs.
 //!
 //! Days are *logical* days ([`DayBoundary::logical_day`]). SQL never returns
 //! individual events: it sums usage per source per 15-minute UTC bucket

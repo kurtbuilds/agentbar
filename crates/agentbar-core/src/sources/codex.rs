@@ -359,7 +359,7 @@ impl Totals {
         c.saturating_mul(100) >= p.saturating_mul(98) || c.saturating_add(l.saturating_mul(2)) >= p
     }
 
-    /// SPEC §3.2: `input` excludes cached input; reasoning is a subset of
+    /// `input` excludes cached input; reasoning is a subset of
     /// output and is split out of it.
     ///
     /// `cache_write_input_tokens` maps to `cache_write_5m` and is *not*

@@ -2,7 +2,7 @@ import Foundation
 
 /// The destination choices shown in onboarding and Settings → Archive, in display order.
 /// `ArchiveDestination.webService` exists in the data model but isn't offered until the
-/// web-service sink is built (SPEC §4.1).
+/// web-service sink is built.
 enum DestinationOption: String, CaseIterable, Identifiable, Sendable {
     case iCloudDrive
     case folder
@@ -59,8 +59,8 @@ enum DestinationOption: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// State and rules of the first-launch sheet: sources first, then the archive destination
-/// (SPEC §9.5, §9.6). A value type so the flow can be tested without views.
+/// State and rules of the first-launch sheet: sources first, then the archive destination.
+/// A value type so the flow can be tested without views.
 struct OnboardingFlow: Equatable, Sendable {
     enum Step: Equatable, Sendable {
         case sources

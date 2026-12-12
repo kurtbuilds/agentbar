@@ -122,7 +122,7 @@ extension ArchiveMachine {
 
 // MARK: - Window notices
 
-/// The archive notices for the window (SPEC §9.6), each dismissible until its condition changes.
+/// The archive notices for the window, each dismissible until its condition changes.
 struct ArchiveNotices: View {
     @Environment(AppModel.self) private var model
 

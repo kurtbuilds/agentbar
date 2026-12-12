@@ -1,4 +1,4 @@
-//! The menu bar ring (SPEC.md §6): today's usage relative to a baseline of
+//! The menu bar ring: today's usage relative to a baseline of
 //! recent *active* days. The current logical day and zero-usage days are
 //! never part of the baseline.
 //!

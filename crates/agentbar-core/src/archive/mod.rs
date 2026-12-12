@@ -1,4 +1,4 @@
-//! The durable history archive (SPEC §4.1).
+//! The durable history archive.
 //!
 //! The local database is a working copy; the archive, in a user-chosen
 //! [`ArchiveSink`], is what survives losing the Mac. Each machine writes only
@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 /// Version of the archive layout (`archive.json`).
 pub const ARCHIVE_FORMAT: u32 = 1;
 
-/// `setting` keys (SPEC §4.1 "Health").
+/// `setting` keys.
 pub mod keys {
     /// Unix ms of the last successful push.
     pub const LAST_PUSH_MS: &str = "archive.last_push_ms";
@@ -334,7 +334,7 @@ impl Engine {
         Ok(())
     }
 
-    /// Back up this machine's rows (SPEC §4.1 "Push"): rewrite the snapshot of
+    /// Back up this machine's rows: rewrite the snapshot of
     /// every dirty month, then `machine.json`. Only rows this machine owns
     /// are exported; rows imported from other machines never are.
     ///

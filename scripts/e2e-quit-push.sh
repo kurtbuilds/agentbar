@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# End-to-end check of "push on quit" (SPEC §4.1) in the real Debug app.
+# End-to-end check of "push on quit" in the real Debug app.
 #
 # Everything happens in a fresh scratch folder: the app runs with
 # `-AgentBarDataDir <scratch>/data` (database + stand-in iCloud Drive) and

@@ -1,4 +1,4 @@
-//! User settings shared by the app and the CLI (SPEC §9.4), stored in the
+//! User settings shared by the app and the CLI, stored in the
 //! `setting` table so both agree on them.
 
 use crate::store::{Reader, Result, Store};
@@ -23,7 +23,7 @@ pub mod keys {
 pub struct Settings {
     pub rollover_hour: u8,
     /// `None` until the first-launch source opt-in finished. The app ingests
-    /// nothing before then (SPEC §9.5).
+    /// nothing before then.
     pub onboarding_completed_ms: Option<i64>,
     pub price_refresh_enabled: bool,
     /// Read-only for callers: [`Settings::save`] never writes it.

@@ -1,7 +1,7 @@
 //! AgentBar core: discovers local AI coding-agent logs, parses token usage,
 //! archives it in SQLite, prices it and aggregates it for the CLI and app.
 //!
-//! Module ownership (see PLAN.md):
+//! Module ownership:
 //! - [`model`], [`parser`], [`time`], [`query`] — shared contracts (F2). Changes
 //!   here affect every stack; keep them additive.
 //! - `sources::*` — one parser per provider (Stack B).

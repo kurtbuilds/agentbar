@@ -2,7 +2,7 @@ import Foundation
 import Testing
 @testable import AgentBar
 
-/// Automatic archive pushes and pulls (SPEC §4.1).
+/// Automatic archive pushes and pulls.
 @MainActor
 @Suite struct ArchiveSyncTests {
     @Test func pushesAfterIngestsThatChangeRowsAtMostEvery15Minutes() async throws {

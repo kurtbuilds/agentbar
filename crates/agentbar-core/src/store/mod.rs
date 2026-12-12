@@ -1,4 +1,4 @@
-//! SQLite archive (SPEC.md §4). One database is shared by the CLI and the app;
+//! SQLite archive. One database is shared by the CLI and the app;
 //! it is opened in WAL mode with a busy timeout so concurrent readers never
 //! block. Writers are serialized by the ingest engine's lock file.
 //!
@@ -17,7 +17,7 @@
 //! when a rebuild re-derives them from logs that are still on disk.
 //!
 //! Every row records its provenance ([`Origin`]): the machine that owns it
-//! (SPEC §4.1) and a hash of the local log it was read from.
+//! and a hash of the local log it was read from.
 
 mod archive;
 mod cursor;
@@ -110,7 +110,7 @@ pub struct StoredEvent {
     pub origin_file: Option<String>,
 }
 
-/// Provenance of a batch of events (SPEC §4.1): who owns them and which
+/// Provenance of a batch of events: who owns them and which
 /// local log they were read from. Merged into stored rows by the rules in
 /// the `merge` module (smallest machine id wins; first file is kept).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -284,7 +284,7 @@ impl Store {
         }
     }
 
-    /// This database's random machine id (SPEC §4.1 "Machine identity"),
+    /// This database's random machine id,
     /// created once when the database is first created. A database restored
     /// from scratch gets a new id.
     pub fn machine_id(&self) -> &str {
@@ -376,8 +376,7 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Delete every stored event and file cursor of `kind` (SPEC §9.5
-    /// "Delete stored data"). The source row and its settings are kept; if the
+    /// Delete every stored event and file cursor of `kind`. The source row and its settings are kept; if the
     /// source is re-enabled, its current logs are ingested from scratch.
     /// Returns the number of events deleted.
     ///

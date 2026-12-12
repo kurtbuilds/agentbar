@@ -1,4 +1,4 @@
-//! UniFFI facade over `agentbar-core` for the macOS app (SPEC §7).
+//! UniFFI facade over `agentbar-core` for the macOS app.
 //!
 //! One object, [`AgentBarCore`], holds three handles on the same database so
 //! that nothing the UI asks for waits behind an ingest:
@@ -107,7 +107,7 @@ fn check_writable(root: &Path) -> Result<()> {
 }
 
 /// `setting` key: unix ms when the user last turned `kind` on or off. A
-/// source detected after onboarding is "new" (SPEC §9.5) until the user
+/// source detected after onboarding is "new" until the user
 /// switches it after it was detected.
 fn acknowledged_key(kind: SourceKind) -> String {
     format!("source.{}.acknowledged", kind.id())
@@ -367,7 +367,7 @@ impl AgentBarCore {
     // ---- writes (writer) -------------------------------------------------
 
     /// Incremental ingest of every enabled source. Does nothing (`ran ==
-    /// false`) until onboarding has finished (SPEC §9.5). Waits for an ingest
+    /// false`) until onboarding has finished. Waits for an ingest
     /// running in another process.
     pub fn ingest(&self) -> Result<CoreIngestReport> {
         let writer = self.writer();
@@ -385,7 +385,7 @@ impl AgentBarCore {
         Ok(writer.ingest()?.into())
     }
 
-    /// Apply a downloaded models.dev `api.json` (SPEC §5): merged over the
+    /// Apply a downloaded models.dev `api.json`: merged over the
     /// active and bundled tables, stored costs recomputed if prices changed.
     /// Invalid data changes nothing and is an error.
     pub fn refresh_prices(&self, models_dev_json: String) -> Result<CorePriceRefresh> {
@@ -399,7 +399,7 @@ impl AgentBarCore {
         }
     }
 
-    /// Delete a source's stored events (SPEC §9.5). Returns the rows deleted.
+    /// Delete a source's stored events. Returns the rows deleted.
     pub fn delete_source_data(&self, source: CoreSource) -> Result<u64> {
         Ok(self.writer().delete_source_data(source.into())?)
     }
@@ -505,7 +505,7 @@ impl AgentBarCore {
     }
 
     /// Switch the archive to `destination` (stored as given) whose folder is
-    /// `to_root` (`None`: no archive). SPEC §9.6: the existing files of
+    /// `to_root` (`None`: no archive). The existing files of
     /// `from_root` are copied first (other Macs' snapshots; this Mac's are
     /// rewritten from the database), then the setting switches and this
     /// Mac's history is pushed. Files of `from_root` that are still iCloud

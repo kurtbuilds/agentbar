@@ -123,8 +123,7 @@ pub(crate) fn decide(stored: Option<&StoredEvent>, incoming: &EventRecord) -> Ou
     }
 }
 
-/// Combine a row's provenance with the [`Origin`] of an incoming copy
-/// (SPEC §4.1 "Cross-Mac dedupe"):
+/// Combine a row's provenance with the [`Origin`] of an incoming copy:
 /// - `origin_machine`: the **smallest** machine id that claims the row. Every
 ///   machine applies the same rule to the same set of claims, so they all
 ///   converge on one owner, which is the only one that exports the row.

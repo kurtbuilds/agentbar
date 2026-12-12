@@ -33,7 +33,7 @@ pub enum GetOutcome {
     NotLocal,
 }
 
-/// A destination for archive files (SPEC §4.1). Keys are `/`-separated paths
+/// A destination for archive files. Keys are `/`-separated paths
 /// relative to the archive root. Every implementation must guarantee that a
 /// reader never observes a partially written object.
 pub trait ArchiveSink: Send + Sync {

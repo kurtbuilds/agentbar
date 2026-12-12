@@ -152,7 +152,7 @@ final class AppModel {
     /// The most recent invalidation, for diagnostics and tests.
     private(set) var lastInvalidation: InvalidationReason?
 
-    // MARK: Archive state (SPEC §4.1, §9.6)
+    // MARK: Archive state
 
     /// The core's archive status; `nil` until first loaded.
     private(set) var archive: ArchiveStatus?
@@ -255,7 +255,7 @@ final class AppModel {
     /// Calls while an ingest is in flight are coalesced: they schedule one more pass after the
     /// current one (so e.g. a source enabled mid-ingest is picked up) and return when it ends.
     func refresh() async {
-        // Nothing is ingested until the user finishes onboarding (SPEC §9.5); the core gates
+        // Nothing is ingested until the user finishes onboarding; the core gates
         // ingest the same way.
         guard !showOnboarding else { return }
         if let refreshTask {
@@ -394,7 +394,7 @@ final class AppModel {
     }
 
     /// Finishes onboarding: applies the chosen sources and archive destination, restores the
-    /// archive if asked (before any local scan, SPEC §4.1 Restore), records completion in the
+    /// archive if asked (before any local scan), records completion in the
     /// core, then runs the first ingest.
     ///
     /// Returns `false`, leaving onboarding open, if the destination couldn't be set.
@@ -506,7 +506,7 @@ final class AppModel {
         return await task.value
     }
 
-    // MARK: - Prices (SPEC §5)
+    // MARK: - Prices
 
     static let priceRefreshInterval: TimeInterval = 24 * 3600
 
@@ -640,7 +640,7 @@ final class AppModel {
         await reloadArchive()
     }
 
-    // MARK: Automatic archive sync (SPEC §4.1)
+    // MARK: Automatic archive sync
 
     /// At most one automatic push per this interval.
     static let autoBackUpInterval: TimeInterval = 15 * 60

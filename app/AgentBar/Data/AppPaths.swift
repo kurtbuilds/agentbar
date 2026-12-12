@@ -32,7 +32,7 @@ struct AppPaths: Sendable, Equatable {
                 .appending(path: "Library/Caches/AgentBar", directoryHint: .isDirectory)
     }
 
-    /// The last models.dev download (SPEC §5).
+    /// The last models.dev download.
     var modelsDevCache: URL { cachesDirectory.appending(path: "models-dev.json") }
 
     static let realICloudDriveRoot = FileManager.default.homeDirectoryForCurrentUser

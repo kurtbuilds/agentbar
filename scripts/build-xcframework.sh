@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds the Rust core for the app (SPEC §7):
+# Builds the Rust core for the app:
 #   app/AgentBarCore.xcframework   static library + C header + module map (agentbarFFI)
 #   app/Generated/AgentBarCore.swift  UniFFI Swift bindings, compiled into the app target
 #

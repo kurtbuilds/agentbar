@@ -1,4 +1,4 @@
-//! Estimated API cost (SPEC.md §5).
+//! Estimated API cost.
 //!
 //! Prices come from a models.dev snapshot (Anthropic, OpenAI and Google
 //! providers) bundled at compile time; `scripts/trim-models-dev.py` produces

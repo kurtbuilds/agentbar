@@ -1,5 +1,5 @@
-//! Moving to another destination (SPEC §9.6: "Changing the destination copies
-//! the existing files to the new one before switching").
+//! Moving to another destination: the existing files are copied to the new
+//! one before switching.
 //!
 //! Files of the old destination that are only iCloud placeholders can't be
 //! copied yet. Their keys are remembered as a [`PendingCopy`] in `setting`

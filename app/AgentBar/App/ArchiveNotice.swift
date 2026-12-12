@@ -1,6 +1,6 @@
 import Foundation
 
-/// A window notice about the archive's health (SPEC §9.6). Pure value: which notices apply is
+/// A window notice about the archive's health. Pure value: which notices apply is
 /// decided by `active(status:iCloudAvailable:now:)`, dismissal by `AppModel`.
 ///
 /// Each notice's `id` names the *condition*, not just the kind: a dismissed notice stays hidden

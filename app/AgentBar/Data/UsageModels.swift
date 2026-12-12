@@ -4,7 +4,7 @@ import Foundation
 // Names deliberately differ from the Rust/UniFFI types (`DayPoint`, `Summary`, `Gauge`, ...)
 // so the integration adapter can map one onto the other without collisions.
 //
-// Day semantics: a "logical day" (rollover-hour shifted, see SPEC §6) is represented as the
+// Day semantics: a "logical day" (rollover-hour shifted) is represented as the
 // `Date` of local midnight that starts that calendar date in `Calendar.current`.
 
 /// A tracked provider. Raw values match the core's `SourceKind::id()`.
@@ -173,7 +173,7 @@ struct UsageSummary: Hashable, Sendable {
     static let empty = UsageSummary(today: .zero, thisWeek: .zero, thisMonth: .zero, allTime: .zero)
 }
 
-/// How the gauge baseline was chosen (SPEC §6). Mirrors `GaugeMode`.
+/// How the gauge baseline was chosen. Mirrors `GaugeMode`.
 enum BaselineMode: String, Hashable, Sendable {
     /// Mean of active same-weekday days in the trailing 28 days.
     case weekday4w

@@ -1,4 +1,4 @@
-//! Applying a fresh models.dev table (SPEC §5 "Refresh").
+//! Applying a fresh models.dev table.
 //!
 //! The caller downloads `https://models.dev/api.json` (the app at most once a
 //! day) and hands the JSON to [`Engine::apply_models_dev`]. The new table is

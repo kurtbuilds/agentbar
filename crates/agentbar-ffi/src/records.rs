@@ -311,7 +311,7 @@ impl From<Gauge> for CoreGauge {
     }
 }
 
-/// A source as stored plus what is on disk (SPEC §9.5).
+/// A source as stored plus what is on disk.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
 pub struct CoreSourceStatus {
     pub source: CoreSource,

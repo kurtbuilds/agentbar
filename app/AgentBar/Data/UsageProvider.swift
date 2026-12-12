@@ -1,7 +1,7 @@
 import Foundation
 
 /// The app's only view of usage data. `RustUsageProvider` adapts the UniFFI `AgentBarCore`
-/// object (SPEC §7); `MockUsageProvider` backs previews, tests and `-AgentBarMock <scenario>`.
+/// object; `MockUsageProvider` backs previews, tests and `-AgentBarMock <scenario>`.
 ///
 /// Days are local-midnight `Date`s of logical days (see `UsageModels.swift`).
 ///
@@ -45,7 +45,7 @@ protocol UsageProvider: Sendable {
     @concurrent func heatmap(_ query: UsageQuery, unit: DisplayUnit) async throws -> [HeatmapCell]
     @concurrent func projects(_ query: UsageQuery) async throws -> [ProjectUsage]
 
-    // MARK: Sources (SPEC §9.5)
+    // MARK: Sources
 
     /// Sources as currently stored (enabled flags, names, archive counts).
     @concurrent func sources() async throws -> [SourceStatus]
@@ -64,13 +64,13 @@ protocol UsageProvider: Sendable {
     /// Settings persisted by the core (including whether onboarding finished).
     @concurrent func settings() async throws -> AppSettings
     @concurrent func updateSettings(_ settings: AppSettings) async throws
-    /// Applies a downloaded models.dev `api.json` (SPEC §5): merged over the current prices
+    /// Applies a downloaded models.dev `api.json`: merged over the current prices
     /// (models that disappeared keep their price), costs recomputed. Records the refresh time.
     /// Returns whether any price changed. Invalid data throws and changes nothing.
     @discardableResult
     @concurrent func applyModelsDev(_ json: Data) async throws -> Bool
 
-    // MARK: Archive (SPEC §4.1, §9.6)
+    // MARK: Archive
 
     /// Destination, health (last push/pull, last error), the Macs found in the archive and the
     /// last two ingest times. Cheap: reads `setting` plus a listing of the destination.
@@ -98,8 +98,8 @@ protocol UsageProvider: Sendable {
     /// but returns `nil` instead of waiting when another process (the CLI) is ingesting, so
     /// the caller retries later.
     @concurrent func backUpInBackground() async throws -> ArchivePushReport?
-    /// Imports other machines' snapshots. On an empty local DB this is the restore (SPEC §4.1
-    /// Restore); afterwards it's the hourly pull. Re-importing is harmless.
+    /// Imports other machines' snapshots. On an empty local DB this is the restore;
+    /// afterwards it's the hourly pull. Re-importing is harmless.
     @discardableResult
     @concurrent func pullArchive() async throws -> ArchivePullReport
 }

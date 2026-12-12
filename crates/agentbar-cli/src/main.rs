@@ -1,4 +1,4 @@
-//! `agentbar`: the AgentBar CLI (SPEC §8). It shares the app's database.
+//! `agentbar`: the AgentBar CLI. It shares the app's database.
 
 mod archive;
 mod gauge;

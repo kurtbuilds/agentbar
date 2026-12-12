@@ -2,7 +2,7 @@ import Foundation
 import Observation
 import ServiceManagement
 
-/// Launch at login (SPEC §9.2: via `SMAppService.mainApp`, on by default).
+/// Launch at login (via `SMAppService.mainApp`, on by default).
 ///
 /// `SMAppService.mainApp.status` is the single source of truth: the user can change it in
 /// System Settings → General → Login Items at any time, so nothing else stores the flag.

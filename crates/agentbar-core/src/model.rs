@@ -135,7 +135,7 @@ impl std::ops::AddAssign for TokenBreakdown {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UsageEvent {
     pub source: SourceKind,
-    /// Provider-specific stable id for this call. See SPEC.md §3 per source.
+    /// Provider-specific stable id for this call (see each source parser).
     pub dedup_key: String,
     /// Unix epoch milliseconds, UTC.
     pub ts_ms: i64,

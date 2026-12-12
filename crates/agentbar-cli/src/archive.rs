@@ -1,4 +1,4 @@
-//! `agentbar archive status|push|pull` (SPEC §8, §4.1).
+//! `agentbar archive status|push|pull`.
 
 use agentbar_core::archive::{ArchiveMachine, icloud_destination, keys};
 use agentbar_core::{ArchiveStatus, Engine, Env, FolderSink, MachineInfo};

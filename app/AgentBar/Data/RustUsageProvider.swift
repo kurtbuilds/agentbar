@@ -1,7 +1,7 @@
 import Foundation
 import Synchronization
 
-/// `UsageProvider` over the Rust core (`AgentBarCore`, SPEC §7).
+/// `UsageProvider` over the Rust core (`AgentBarCore`).
 ///
 /// Every core call blocks, so each runs on a dedicated executor, never on the main thread or
 /// the cooperative pool (see `BlockingCoreExecutor`):

@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// First-launch sheet, two steps: choose which detected sources to track, then where to keep
-/// the history (SPEC §9.5, §9.6). Nothing is ingested until the last Continue. The rules live in
+/// the history. Nothing is ingested until the last Continue. The rules live in
 /// `OnboardingFlow`; this view only renders it.
 struct OnboardingView: View {
     @Environment(AppModel.self) private var model

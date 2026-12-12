@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
 /// Migration `i` (0-based) upgrades the schema from version `i` to `i + 1`.
 pub(super) const MIGRATIONS: &[&str] = &[
-    // v1 — SPEC.md §4, plus two additive columns:
+    // v1 — the base schema, plus two additive columns:
     // - usage_event.cwd: the raw working directory, kept so project attribution
     //   can be recomputed later without re-reading (possibly deleted) logs.
     // - file_cursor.companion_mtime_ns: max mtime of a Rewritable file's
@@ -81,7 +81,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     CREATE INDEX usage_event_unpriced ON usage_event(source_id) WHERE price_version IS NULL;
     ALTER TABLE file_cursor ADD COLUMN prefix_hash INTEGER;
     "#,
-    // v3 — provenance for the archive (SPEC §4.1):
+    // v3 — provenance for the archive:
     // - setting `machine_id`: a random UUID v4, created once, here, so every
     //   database has one before any row needs it.
     // - usage_event.origin_machine: the machine that owns (exports) the row.
@@ -102,7 +102,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     ALTER TABLE usage_event ADD COLUMN origin_file TEXT;
     UPDATE usage_event SET origin_machine = (SELECT value FROM setting WHERE key = 'machine_id');
     "#,
-    // v4 — archive push (SPEC §4.1 "Push"): `archive_dirty_month` lists the
+    // v4 — archive push: `archive_dirty_month` lists the
     // UTC months ('YYYY-MM') whose snapshot of this machine's rows is stale.
     // Triggers mark a month whenever a row this machine owns (before or
     // after the change) is inserted, deleted, or has an archived column
@@ -142,7 +142,7 @@ pub(super) const MIGRATIONS: &[&str] = &[
     SELECT DISTINCT strftime('%Y-%m', ts_utc / 1000, 'unixepoch') FROM usage_event
     WHERE origin_machine = (SELECT value FROM setting WHERE key = 'machine_id');
     "#,
-    // v5 — archive pull (SPEC §4.1 "Pull"): `archive_file` remembers each
+    // v5 — archive pull: `archive_file` remembers each
     // snapshot as last seen (size, modified time) so a pull only imports
     // files that changed. `error` (additive): why the file could not be
     // imported; it is not retried until it changes.

@@ -83,7 +83,7 @@ actor MockUsageProvider: UsageProvider {
     private let queryLatency: Duration
     private let ingestLatency: Duration
 
-    // Archive state (SPEC §4.1). Nothing here touches the filesystem except read-only checks of
+    // Archive state. Nothing here touches the filesystem except read-only checks of
     // a picked folder; the iCloud "archive" is entirely in memory.
     private let iCloud: ICloudDriveCheck
     private var archiveDestination: ArchiveDestination = .iCloudDrive
@@ -342,7 +342,7 @@ actor MockUsageProvider: UsageProvider {
 
     // MARK: - Queries
 
-    /// SPEC §6, applied to one source or to all enabled sources. The first qualifying mode wins;
+    /// The gauge baseline rules, applied to one source or to all enabled sources. The first qualifying mode wins;
     /// today and zero-usage days never count toward a baseline.
     func gauge(unit: DisplayUnit, source: SourceID?) async throws -> GaugeState {
         try await latency()

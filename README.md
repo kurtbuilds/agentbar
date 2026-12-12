@@ -11,8 +11,6 @@ no OAuth.
 - `crates/agentbar-ffi` — UniFFI bindings for the Swift app
 - `app/` — SwiftUI/AppKit menu bar app
 
-See [SPEC.md](SPEC.md) for the design and [PLAN.md](PLAN.md) for the PR breakdown.
-
 ## Install
 
 Requires macOS 26 on Apple silicon.

@@ -1,4 +1,4 @@
-//! Store side of the archive (SPEC §4.1): dirty-month bookkeeping and the
+//! Store side of the archive: dirty-month bookkeeping and the
 //! monthly snapshot files.
 //!
 //! A snapshot is a small standalone SQLite file (rollback journal, never

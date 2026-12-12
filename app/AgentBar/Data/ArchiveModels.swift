@@ -1,6 +1,6 @@
 import Foundation
 
-// App-native mirrors of the core's archive types (SPEC §4.1, §9.6). The Rust side (S2/S3) keeps
+// App-native mirrors of the core's archive types. The Rust side (S2/S3) keeps
 // these in `setting` (`archive.*`) and the archive folder itself; I9 maps the FFI records onto
 // these structs.
 
@@ -147,7 +147,7 @@ struct ArchiveStatus: Hashable, Sendable {
     var filesAwaitingCopy: Int = 0
     /// The most recent ingest of local logs.
     var lastScan: Date?
-    /// The most recent stretch of 25+ days without an ingest (SPEC §4.1 Health): AgentBar wasn't
+    /// The most recent stretch of 25+ days without an ingest: AgentBar wasn't
     /// running while Claude Code may have deleted transcripts it never read. The core records it
     /// when an ingest ends such a gap and forgets it 30 days later.
     var scanGap: DateInterval?
@@ -221,7 +221,7 @@ struct ICloudDriveCheck: Sendable {
     /// folder under `-AgentBarDataDir` in development runs; see `AppPaths`).
     static var driveRoot: URL { AppPaths.current.iCloudDriveRoot }
 
-    /// `iCloud Drive/AgentBar/`, the archive folder (SPEC §4.1).
+    /// `iCloud Drive/AgentBar/`, the archive folder.
     static var archiveDirectory: URL { driveRoot.appending(path: "AgentBar", directoryHint: .isDirectory) }
 
     /// The real check. `ubiquityIdentityToken` needs an iCloud entitlement this non-sandboxed

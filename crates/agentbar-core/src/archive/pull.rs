@@ -1,4 +1,4 @@
-//! Pull: import other machines' snapshots (SPEC §4.1 "Pull" and "Restore").
+//! Pull: import other machines' snapshots.
 
 use super::{
     ARCHIVE_JSON, ArchiveError, ArchiveManifest, ArchiveSink, Fetched, GetOutcome, MACHINES_PREFIX,
@@ -37,8 +37,8 @@ pub struct PullReport {
     /// Snapshots imported earlier that are gone from the archive.
     pub files_gone: u64,
     /// Rows this machine had handed to another machine that it took back,
-    /// because that machine's snapshot no longer holds them or is gone
-    /// (SPEC §4.1 "Cross-Mac dedupe"). They are exported on the next push.
+    /// because that machine's snapshot no longer holds them or is gone.
+    /// They are exported on the next push.
     pub events_reclaimed: u64,
     /// Keys whose content is not on this Mac (iCloud placeholders). The app
     /// should ask iCloud to download them; the next pull retries them.
