@@ -2,8 +2,8 @@
 #   brew tap kurtbuilds/agentbar https://github.com/kurtbuilds/agentbar
 #   brew install --cask agentbar
 cask "agentbar" do
-  version "0.0.0"
-  sha256 :no_check
+  version "0.2.0"
+  sha256 "70a119319daebb9041af9815d2e492f05cfbae48a2ecec69bd61eb112eaf9160"
 
   url "https://github.com/kurtbuilds/agentbar/releases/download/v#{version}/AgentBar-#{version}.zip"
   name "AgentBar"
