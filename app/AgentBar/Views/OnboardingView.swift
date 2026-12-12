@@ -82,13 +82,15 @@ struct OnboardingView: View {
     }
 
     private func row(_ status: SourceStatus) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             SourceIcon(source: status.source, enabled: status.detected)
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 2) {
                 Text(status.displayName)
                     .font(.body.weight(.medium))
                     .foregroundStyle(status.detected ? .primary : .secondary)
-                SourceDetails(status: status)
+                Text(rowCaption(status))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
             Toggle(status.displayName, isOn: Binding(
@@ -101,6 +103,14 @@ struct OnboardingView: View {
         }
         .padding(12)
         .opacity(status.detected ? 1 : 0.6)
+    }
+
+    /// What the user needs to decide: is the agent here, and how much history does it have.
+    /// Log locations and file counts live in Settings.
+    private func rowCaption(_ status: SourceStatus) -> String {
+        guard status.detected else { return "Not found on this Mac" }
+        guard let first = status.firstEvent else { return "Found on this Mac" }
+        return "History since \(first.formatted(.dateTime.month(.abbreviated).day().year()))"
     }
 
     // MARK: Step 2: archive destination
