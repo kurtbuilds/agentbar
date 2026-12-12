@@ -334,9 +334,9 @@ Crates: `clap`, `comfy-table`, `owo-colors`.
 ## 9. macOS app
 
 ### 9.1 Menu bar
-- **Icon:** an `NSStatusItem` with a custom-drawn ring about 16pt across.
-  - Track at 20% opacity, Activity-style gradient arc.
-  - The second lap is drawn darker over the first, with an end-cap shadow, like Apple Watch.
+- **Icon:** an `NSStatusItem` with a monochrome template ring about 16pt across, tinted by the system like other menu bar icons.
+  - A faint track and a solid arc from 12 o'clock showing today's fill from 0 to 100%. At 100% the ring is closed.
+  - Over 100%, the ring stays closed and a solid dot appears in the center. The menu bar ring doesn't lap; the in-app rings keep the colored, lapping style.
 - **Redraw triggers:** after each ingest, and once a minute (time-of-day mode and day rollover).
 - **Left click:** open or focus the main window.
 - **Right click:** menu with Open, Refresh now, Settings…, Quit.

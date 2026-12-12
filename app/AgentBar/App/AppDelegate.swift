@@ -239,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func setUpStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         guard let button = statusItem.button else { return }
-        button.image = RingRenderer.image(fill: 0)
+        button.image = MenuBarIcon.image(fill: 0)
         button.imagePosition = .imageOnly
         button.target = self
         button.action = #selector(statusItemClicked(_:))
@@ -260,7 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func updateStatusItem() {
         guard let button = statusItem?.button else { return }
         let gauge = model.gauge
-        button.image = RingRenderer.image(fill: gauge?.fill ?? 0)
+        button.image = MenuBarIcon.image(fill: gauge?.fill ?? 0)
         button.toolTip = GaugeText.tooltip(gauge)
         button.setAccessibilityLabel("AgentBar: " + GaugeText.tooltip(gauge))
     }
