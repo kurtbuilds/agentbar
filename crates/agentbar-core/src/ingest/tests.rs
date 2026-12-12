@@ -433,9 +433,11 @@ fn project_resolution() {
     let repo = fx.dir.path().join("repo");
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     std::fs::create_dir_all(repo.join("sub/deep")).unwrap();
-    let wt = fx.dir.path().join("worktree");
-    std::fs::create_dir_all(&wt).unwrap();
-    write(&wt.join(".git"), "gitdir: elsewhere\n");
+    // A submodule: `.git` file into the superproject's `modules/`, no
+    // `commondir`; it stays its own project.
+    let sm = fx.dir.path().join("submodule");
+    std::fs::create_dir_all(&sm).unwrap();
+    write(&sm.join(".git"), "gitdir: elsewhere\n");
     let plain = fx.dir.path().join("plain");
     std::fs::create_dir_all(&plain).unwrap();
     let gone = fx.dir.path().join("gone/away");
@@ -444,11 +446,11 @@ fn project_resolution() {
     let none = Path::new("");
     assert_eq!(resolve_project(&s(&repo.join("sub/deep")), none), s(&repo));
     assert_eq!(resolve_project(&s(&repo), none), s(&repo));
-    assert_eq!(resolve_project(&s(&wt), none), s(&wt));
-    assert_eq!(resolve_project(&s(&gone), none), s(&gone));
+    assert_eq!(resolve_project(&s(&sm), none), s(&sm));
     // Outside any repo (the temp dir is not inside a git checkout).
     if !fx.dir.path().ancestors().any(|a| a.join(".git").exists()) {
         assert_eq!(resolve_project(&s(&plain), none), s(&plain));
+        assert_eq!(resolve_project(&s(&gone), none), s(&gone));
     }
 
     write(
@@ -466,6 +468,112 @@ fn project_resolution() {
     assert_eq!(get("k1").cwd, Some(s(&repo.join("sub"))));
     assert_eq!(get("k2").project, None);
     assert_eq!(get("k3").project, Some(s(&gone)));
+}
+
+/// A linked worktree as `git worktree add` lays it out: `<wt>/.git` names
+/// `<repo>/.git/worktrees/<name>`, whose `commondir` is `../..`.
+fn add_worktree(repo: &Path, wt: &Path, name: &str) {
+    let admin = repo.join(".git/worktrees").join(name);
+    std::fs::create_dir_all(&admin).unwrap();
+    write(&admin.join("commondir"), "../..\n");
+    std::fs::create_dir_all(wt).unwrap();
+    write(&wt.join(".git"), &format!("gitdir: {}\n", admin.display()));
+}
+
+#[test]
+fn project_resolution_groups_worktrees_by_repo() {
+    let fx = Fixture::new();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let none = Path::new("");
+    let repo = fx.dir.path().join("myrepo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+    // Inside the repo (e.g. `.claude/worktrees/<name>`).
+    let inner = repo.join(".claude/worktrees/feature-x");
+    add_worktree(&repo, &inner, "feature-x");
+    std::fs::create_dir_all(inner.join("src")).unwrap();
+    assert_eq!(resolve_project(&s(&inner), none), s(&repo));
+    assert_eq!(resolve_project(&s(&inner.join("src")), none), s(&repo));
+
+    // Elsewhere, under a different folder name.
+    let outer = fx.dir.path().join("elsewhere/other-name");
+    add_worktree(&repo, &outer, "other-name");
+    assert_eq!(resolve_project(&s(&outer), none), s(&repo));
+
+    // A relative `gitdir:` path.
+    let rel = fx.dir.path().join("rel-wt");
+    let admin = repo.join(".git/worktrees/rel-wt");
+    std::fs::create_dir_all(&admin).unwrap();
+    write(&admin.join("commondir"), "../..\n");
+    std::fs::create_dir_all(&rel).unwrap();
+    write(
+        &rel.join(".git"),
+        "gitdir: ../myrepo/.git/worktrees/rel-wt\n",
+    );
+    assert_eq!(resolve_project(&s(&rel), none), s(&repo));
+
+    // A bare repository's worktree resolves to the bare repository.
+    let bare = fx.dir.path().join("bare.git");
+    let admin = bare.join("worktrees/main");
+    std::fs::create_dir_all(&admin).unwrap();
+    write(&admin.join("commondir"), "../..\n");
+    let bwt = fx.dir.path().join("bare-main");
+    std::fs::create_dir_all(&bwt).unwrap();
+    write(&bwt.join(".git"), &format!("gitdir: {}\n", admin.display()));
+    assert_eq!(resolve_project(&s(&bwt), none), s(&bare));
+
+    // A removed worktree inside the repo still belongs to it.
+    let removed = repo.join(".claude/worktrees/long-gone/sub");
+    assert_eq!(resolve_project(&s(&removed), none), s(&repo));
+}
+
+#[test]
+fn ingest_reresolves_stored_projects_once() {
+    let fx = Fixture::new();
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let repo = fx.dir.path().join("myrepo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let wt = repo.join(".claude/worktrees/wt");
+    add_worktree(&repo, &wt, "wt");
+
+    write(&fx.file("a.jsonl"), &format!("k1 1000 5 {}\n", s(&wt)));
+    let e = fx.engine();
+    e.ingest().unwrap();
+    let get = |k| e.store().get_event(SourceKind::Claude, k).unwrap().unwrap();
+    assert_eq!(get("k1").project, Some(s(&repo)));
+
+    // Simulate a row stored by the old rules, plus one owned by another
+    // machine, which must be left alone.
+    e.store()
+        .exec("UPDATE usage_event SET project = cwd", [])
+        .unwrap();
+    e.store()
+        .exec(
+            "INSERT INTO usage_event (source_id, dedup_key, ts_utc, model, cwd, project, \
+             input, output, reasoning, cache_read, cache_write_5m, cache_write_1h, origin_machine) \
+             SELECT source_id, 'k-remote', ts_utc, model, cwd, cwd, 0, 0, 0, 0, 0, 0, 'other' \
+             FROM usage_event WHERE dedup_key = 'k1'",
+            [],
+        )
+        .unwrap();
+    e.store().delete_meta_for_test(meta_keys::PROJECT_RESOLVER);
+    e.ingest().unwrap();
+    assert_eq!(get("k1").project, Some(s(&repo)));
+    assert_eq!(get("k-remote").project, Some(s(&wt)));
+    assert_eq!(
+        e.store().meta(meta_keys::PROJECT_RESOLVER).unwrap(),
+        Some(PROJECT_RESOLVER_VERSION.to_string())
+    );
+
+    // Already current: not re-run.
+    e.store()
+        .exec(
+            "UPDATE usage_event SET project = 'stale' WHERE dedup_key = 'k1'",
+            [],
+        )
+        .unwrap();
+    e.ingest().unwrap();
+    assert_eq!(get("k1").project, Some("stale".into()));
 }
 
 #[test]

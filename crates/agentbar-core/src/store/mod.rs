@@ -496,6 +496,41 @@ impl Store {
         set_kv(&self.conn, "meta", key, value)
     }
 
+    /// Distinct non-empty cwds of rows this machine owns.
+    pub(crate) fn local_cwds(&self) -> Result<Vec<String>> {
+        let mut st = self.conn.prepare(
+            "SELECT DISTINCT cwd FROM usage_event \
+             WHERE origin_machine = ?1 AND cwd IS NOT NULL AND cwd != ''",
+        )?;
+        let rows = st.query_map(params![self.machine_id], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Set the project of every row this machine owns, by cwd, in one
+    /// transaction. Rows whose project is already right are left alone.
+    pub(crate) fn set_local_projects(&self, projects: &[(String, String)]) -> Result<u64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut n = 0;
+        {
+            let mut st = tx.prepare(
+                "UPDATE usage_event SET project = ?3 \
+                 WHERE origin_machine = ?1 AND cwd = ?2 AND project IS NOT ?3",
+            )?;
+            for (cwd, project) in projects {
+                n += st.execute(params![self.machine_id, cwd, project])? as u64;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn delete_meta_for_test(&self, key: &str) {
+        self.conn
+            .execute("DELETE FROM meta WHERE key = ?1", params![key])
+            .unwrap();
+    }
+
     /// Run `sql` directly (test fixtures only).
     #[cfg(test)]
     pub(crate) fn exec(&self, sql: &str, p: impl rusqlite::Params) -> Result<usize> {

@@ -48,6 +48,9 @@ pub mod meta_keys {
     pub const LAST_INGEST: &str = "last_ingest";
     /// `"<start ms>,<end ms>"` of the most recent scan gap.
     pub const SCAN_GAP: &str = "scan_gap";
+    /// [`super::PROJECT_RESOLVER_VERSION`] the stored projects were
+    /// resolved with.
+    pub const PROJECT_RESOLVER: &str = "project_resolver";
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -330,25 +333,75 @@ fn plan(
     }
 }
 
-/// Resolve a session's working directory to its project: the nearest
-/// ancestor (including itself) that contains `.git` (a directory, or a file
-/// for worktrees/submodules). A cwd outside any repo — or one that no longer
-/// exists — is its own project.
+/// Version of [`resolve_project`]'s rules. Stored in `meta` under
+/// [`meta_keys::PROJECT_RESOLVER`]; when it is behind, the next ingest
+/// re-resolves the project of every locally owned row from its stored cwd.
+pub const PROJECT_RESOLVER_VERSION: u32 = 2;
+
+/// Resolve a session's working directory to its project: the repository
+/// that contains it. That is the nearest ancestor (including itself) with a
+/// `.git` entry, except that a linked worktree (`.git` file pointing into
+/// another repository's `worktrees/`) resolves to the main repository, so
+/// every worktree of a repo counts as one project. A submodule stays its own
+/// project. A cwd that no longer exists (e.g. a removed worktree) resolves
+/// through its nearest surviving ancestor; one outside any repo is its own
+/// project.
 ///
 /// The search stops *below* `home`: `$HOME` itself is never a project root
 /// (a dotfiles repo at `~/.git` would otherwise claim every directory under
 /// home that is not in another repo). Pass an empty `home` to disable.
 pub fn resolve_project(cwd: &str, home: &Path) -> String {
     let p = Path::new(cwd);
-    if !p.is_dir() {
-        return cwd.to_string();
-    }
     let in_home = !home.as_os_str().is_empty() && p.starts_with(home);
     p.ancestors()
         .take_while(|a| !in_home || (a.starts_with(home) && *a != home))
         .find(|a| a.join(".git").symlink_metadata().is_ok())
-        .map(|a| a.to_string_lossy().into_owned())
+        .map(|a| {
+            main_worktree(a)
+                .unwrap_or_else(|| a.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        })
         .unwrap_or_else(|| cwd.to_string())
+}
+
+/// For a linked worktree at `dir` (whose `.git` is a `gitdir: …` file into
+/// `<common>/worktrees/<name>`, which holds a `commondir` file), the main
+/// repository: the parent of `<common>` when that is a `.git` directory,
+/// else `<common>` itself (a bare repository). `None` for anything else —
+/// a normal checkout, a submodule, or unreadable metadata.
+fn main_worktree(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    if !dot_git.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+    let gitdir = normalize(&dir.join(gitdir));
+    let common = std::fs::read_to_string(gitdir.join("commondir")).ok()?;
+    let common = normalize(&gitdir.join(common.trim()));
+    if common.file_name()? == ".git" {
+        common.parent().map(Path::to_path_buf)
+    } else {
+        Some(common)
+    }
+}
+
+/// Lexically resolve `.` and `..` (no symlinks followed), so a worktree's
+/// relative `commondir` (usually `../..`) yields a clean path.
+fn normalize(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Advisory, cross-process exclusive lock; released on drop.
@@ -615,6 +668,7 @@ impl Engine {
             started_ms,
             ..Default::default()
         };
+        self.reresolve_projects(&mut ctx)?;
         for kind in self.kinds() {
             if !enabled.contains(&kind) || scope.only.is_some_and(|k| k != kind) {
                 continue;
@@ -757,6 +811,34 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Recompute the project of every locally owned row from its stored cwd
+    /// when [`resolve_project`]'s rules changed since they were stored. Rows
+    /// imported from other machines keep their project: their cwds are
+    /// resolved on the machine that owns them.
+    fn reresolve_projects(&self, ctx: &mut FileCtx<'_>) -> Result<(), StoreError> {
+        let stored = self
+            .store
+            .meta(meta_keys::PROJECT_RESOLVER)?
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0);
+        if stored >= PROJECT_RESOLVER_VERSION {
+            return Ok(());
+        }
+        let cwds = self.store.local_cwds()?;
+        let projects: Vec<(String, String)> = cwds
+            .into_iter()
+            .map(|cwd| {
+                let project = ctx.project(&cwd, &self.env.home);
+                (cwd, project)
+            })
+            .collect();
+        self.store.set_local_projects(&projects)?;
+        self.store.set_meta(
+            meta_keys::PROJECT_RESOLVER,
+            &PROJECT_RESOLVER_VERSION.to_string(),
+        )
     }
 
     /// Record that an ingest finished at `finished_ms`, and a scan gap if
