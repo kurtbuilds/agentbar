@@ -389,17 +389,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///
     /// - AppKit refuses `terminate(_:)` while a window has a sheet attached, so the onboarding
     ///   sheet would make the app unquittable: end any sheet first.
-    /// - `terminate(_:)` runs from a run-loop callout, never from inside a main-queue block
-    ///   (a `Task` on the main actor, a dispatch source), so anything AppKit runs while
-    ///   terminating doesn't sit inside a main-queue block that hasn't returned.
+    /// - The menu bar icon is removed first, so it is gone the moment Quit is chosen and never
+    ///   depends on the system cleaning up after the process.
+    /// - `terminate(_:)` is called right here, not scheduled for later: nothing delays or
+    ///   vetoes termination (there is no `applicationShouldTerminate`), and a scheduled call
+    ///   only runs once the run loop wakes up again, which for an idle menu bar app can be the
+    ///   next click on its icon. Only a sheet that was just ended gets one more main-queue
+    ///   turn to detach (`DispatchQueue.main.async` wakes the run loop).
     ///
     /// Quitting doesn't wait for iCloud: unsent usage stays marked in the database and is
     /// uploaded at the next launch.
     @objc func quit(_ sender: Any?) {
+        removeStatusItem()
+        var endedSheet = false
         for window in NSApp.windows {
-            if let sheet = window.attachedSheet { window.endSheet(sheet) }
+            if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+                endedSheet = true
+            }
         }
-        RunLoop.main.perform { MainActor.assumeIsolated { NSApp.terminate(nil) } }
+        if endedSheet {
+            DispatchQueue.main.async { NSApp.terminate(nil) }
+        } else {
+            NSApp.terminate(nil)
+        }
+    }
+
+    /// Any other way the app terminates (logout, an update's relaunch, an Apple event).
+    func applicationWillTerminate(_ notification: Notification) {
+        removeStatusItem()
+    }
+
+    private func removeStatusItem() {
+        guard let item = statusItem else { return }
+        NSStatusBar.system.removeStatusItem(item)
+        statusItem = nil
     }
 
     /// ⌘Q: close every AgentBar window. The last one closing drops the app back to the menu
