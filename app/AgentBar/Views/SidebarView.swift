@@ -6,8 +6,16 @@ struct SidebarView: View {
     var body: some View {
         @Bindable var model = model
         List(selection: $model.selection) {
-            row(.overall, title: "Overall", image: Image(systemName: AppStyle.overallSymbol), tint: .secondary,
-                amount: model.todayBySource.values.reduce(.zero, +))
+            Section {
+                row(.overall, title: "Overall", image: Image(systemName: AppStyle.overallSymbol), tint: .secondary,
+                    amount: model.todayBySource.values.reduce(.zero, +))
+            } header: {
+                // The badges are today's usage only; say so above their column.
+                HStack {
+                    Spacer()
+                    Text("Today")
+                }
+            }
             if !model.enabledSources.isEmpty {
                 Section("Sources") {
                     ForEach(model.enabledSources) { s in
