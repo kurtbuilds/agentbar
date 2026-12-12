@@ -1,5 +1,5 @@
 name: Release
-# Pushing a tag vX.Y.Z (`just release X.Y.Z`) builds, signs and notarizes AgentBar, publishes
+# Pushing a tag vX.Y.Z (on any commit; `just release X.Y.Z` tags main's tip) builds, signs and notarizes AgentBar, publishes
 # a GitHub Release with the zip and the Sparkle appcast, and points the Homebrew cask at it.
 # Secrets and one-time setup: docs/RELEASING.md.
 on:
@@ -24,16 +24,17 @@ jobs:
           # The build number is the commit count (scripts/package-app.sh).
           fetch-depth: 0
 
-      - name: Check the tag matches the versions in the repo
+      # The tag is the version: the repo's own version numbers are only for local builds.
+      - name: Take the version from the tag
         run: |
           version="${TAG#v}"
-          echo "VERSION=$version" >> "$GITHUB_ENV"
-          app=$(sed -n 's/^ *MARKETING_VERSION: "\(.*\)"/\1/p' app/project.yml | head -1)
-          cargo=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          if [[ "$app" != "$version" || "$cargo" != "$version" ]]; then
-            echo "::error::Tag $TAG, but project.yml says $app and Cargo.toml says $cargo. Release with 'just release $version'."
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Tags must look like v1.2.3, got $TAG"
             exit 1
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          # The CLI reports its crate version (`agentbar --version`).
+          sed -i '' "s/^version = \".*\"/version = \"$version\"/" Cargo.toml
 
       - name: Select newest Xcode
         run: |
@@ -45,6 +46,8 @@ jobs:
           toolchain: "1.95"
           targets: aarch64-apple-darwin
       - uses: Swatinem/rust-cache@v2
+      - name: Record the new crate version in Cargo.lock
+        run: cargo update --workspace
       - run: brew install xcodegen
 
       - name: Import the Developer ID certificate
@@ -111,12 +114,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha=$(shasum -a 256 "dist/AgentBar-$VERSION.zip" | awk '{ print $1 }')
+          # Drop this job's version edits (Cargo.toml, Cargo.lock) before switching to main.
+          git reset --hard --quiet
           git fetch origin main
           git checkout -B main origin/main
           sed -i '' -e "s/^  version .*/  version \"$VERSION\"/" -e "s/^  sha256 .*/  sha256 \"$sha\"/" Casks/agentbar.rb
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "Cask: AgentBar $VERSION"
+          git commit -m "Cask: AgentBar $VERSION" Casks/agentbar.rb
           git push origin main
 
       - name: Remove the signing keychain

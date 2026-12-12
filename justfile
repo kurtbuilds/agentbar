@@ -54,18 +54,12 @@ package *args:
 test-update:
     scripts/test-update.sh
 
-# Release X.Y.Z from main: bump, commit, tag, push; CI publishes it (docs/RELEASING.md).
+# Release X.Y.Z: tag main's tip vX.Y.Z and push the tag; CI builds and publishes it (docs/RELEASING.md).
 release version:
     #!/usr/bin/env bash
     set -euo pipefail
     [[ "{{version}}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "usage: just release X.Y.Z" >&2; exit 2; }
-    [[ "$(git branch --show-current)" == main ]] || { echo "Release from main." >&2; exit 1; }
-    [[ -z "$(git status --porcelain)" ]] || { echo "Commit or set aside your changes first." >&2; exit 1; }
-    git pull --ff-only --quiet
-    sed -i '' 's/^version = ".*"/version = "{{version}}"/' Cargo.toml
-    sed -i '' 's/^\( *MARKETING_VERSION: \)".*"/\1"{{version}}"/' app/project.yml
-    cargo update --workspace --quiet
-    git commit -qam "Release {{version}}"
-    git tag -a "v{{version}}" -m "AgentBar {{version}}"
-    git push --quiet origin main "v{{version}}"
-    echo "Pushed v{{version}}: https://github.com/kurtbuilds/agentbar/actions/workflows/release.yml"
+    git fetch --quiet origin main --tags
+    git tag -a "v{{version}}" -m "AgentBar {{version}}" origin/main
+    git push --quiet origin "v{{version}}"
+    echo "Tagged $(git rev-parse --short origin/main) as v{{version}}: https://github.com/kurtbuilds/agentbar/actions/workflows/release.yml"

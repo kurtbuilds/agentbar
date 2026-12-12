@@ -4,8 +4,10 @@
 just release 0.2.0
 ```
 
-That sets the version in `Cargo.toml` and `app/project.yml`, commits, tags `v0.2.0` and
-pushes. The tag starts [the Release workflow](../.github/workflows/release.yml), which:
+That tags the tip of `main` as `v0.2.0` and pushes the tag. Any tag of the form `vX.Y.Z`
+on any commit does the same (`git tag v0.2.0 && git push origin v0.2.0`): the tag is the
+version, and the versions in `Cargo.toml` and `app/project.yml` only matter for local builds.
+The tag starts [the Release workflow](../.github/workflows/release.yml), which:
 
 1. builds the app and the `agentbar` CLI (the CLI ships inside the app, in
    `Contents/Helpers/agentbar`);
@@ -26,7 +28,8 @@ Installed copies pick up the release within 6 hours, with no prompts (see below)
   `AppUpdater` then installs and relaunches at once if no AgentBar window is open, or when the
   last one closes. Quitting installs it too.
 - **Version order.** Sparkle compares `CFBundleVersion`, which is the commit count of the
-  release commit, so it only grows on `main`. `CFBundleShortVersionString` is the tag.
+  tagged commit, so it only grows along `main`: tag a commit newer than the last release, or
+  installed copies won't take it. `CFBundleShortVersionString` is the tag.
 - **Homebrew.** The cask says `auto_updates true`, so `brew upgrade` leaves the app to Sparkle.
 
 ## Local development
