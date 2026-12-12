@@ -48,20 +48,6 @@ fn add_tokens(a: &mut TokenBreakdown, b: &TokenBreakdown) {
     a.cache_write_1h = a.cache_write_1h.saturating_add(b.cache_write_1h);
 }
 
-/// Every token, saturating (see [`TokenBreakdown::total`]).
-fn total_tokens(t: &TokenBreakdown) -> u64 {
-    [
-        t.input,
-        t.output,
-        t.reasoning,
-        t.cache_read,
-        t.cache_write_5m,
-        t.cache_write_1h,
-    ]
-    .into_iter()
-    .fold(0u64, u64::saturating_add)
-}
-
 /// Add `b` to `a` (saturating).
 pub fn add_amount(a: &mut Amount, b: &Amount) {
     add_tokens(&mut a.tokens, &b.tokens);
@@ -76,27 +62,16 @@ pub fn accumulate(a: &mut Amount, tokens: &TokenBreakdown, cost_usd: Option<f64>
     a.events = a.events.saturating_add(1);
     match cost_usd {
         Some(c) => a.cost_usd += c,
-        None => a.unpriced_tokens = a.unpriced_tokens.saturating_add(total_tokens(tokens)),
+        None => a.unpriced_tokens = a.unpriced_tokens.saturating_add(tokens.total()),
     }
 }
 
 /// [`Amount::value`] computed with saturating arithmetic, so no stored
-/// value can overflow. Tokens mode excludes cache reads.
+/// value can overflow. Tokens mode counts every token, cache reads included.
 pub fn metric_value(a: &Amount, metric: Metric) -> f64 {
     match metric {
         Metric::Cost => a.cost_usd,
-        Metric::Tokens => {
-            let t = &a.tokens;
-            [
-                t.input,
-                t.output,
-                t.reasoning,
-                t.cache_write_5m,
-                t.cache_write_1h,
-            ]
-            .into_iter()
-            .fold(0u64, u64::saturating_add) as f64
-        }
+        Metric::Tokens => a.tokens.total() as f64,
     }
 }
 
@@ -477,7 +452,7 @@ pub fn by_model(q: &impl Queries, filter: &Filter, b: &DayBoundary) -> Result<Ve
         a.source
             .cmp(&b.source)
             .then_with(|| b.amount.cost_usd.total_cmp(&a.amount.cost_usd))
-            .then_with(|| total_tokens(&b.amount.tokens).cmp(&total_tokens(&a.amount.tokens)))
+            .then_with(|| b.amount.tokens.total().cmp(&a.amount.tokens.total()))
             .then_with(|| a.model.cmp(&b.model))
     });
     Ok(rows)

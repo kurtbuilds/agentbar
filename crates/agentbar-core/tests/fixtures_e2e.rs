@@ -269,8 +269,8 @@ fn projects_and_source_filter() {
     assert_eq!(
         rows,
         [
-            ("codex-project".to_string(), 5),
             ("agy-project".to_string(), 2),
+            ("codex-project".to_string(), 5),
             ("project".to_string(), 7),
         ]
     );

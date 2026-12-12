@@ -13,7 +13,7 @@ pub struct HeatmapArgs {
     /// Calendar year to show [default: the trailing 365 days]
     #[arg(long, value_name = "YYYY")]
     year: Option<i32>,
-    /// cost or tokens (tokens exclude cache reads)
+    /// cost or tokens (tokens include cache reads)
     #[arg(long, value_name = "METRIC", default_value = "cost", value_parser = parse_metric)]
     metric: Metric,
     /// Only this source (claude, codex, antigravity)

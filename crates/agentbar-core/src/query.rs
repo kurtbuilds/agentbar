@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 /// Which number the UI is showing. Charts in `Tokens` mode and the gauge use
-/// [`TokenBreakdown::metric_tokens`] (excludes cache reads).
+/// [`TokenBreakdown::total`] (every token, cache reads included).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Metric {
@@ -48,7 +48,7 @@ impl Amount {
     pub fn value(&self, metric: Metric) -> f64 {
         match metric {
             Metric::Cost => self.cost_usd,
-            Metric::Tokens => self.tokens.metric_tokens() as f64,
+            Metric::Tokens => self.tokens.total() as f64,
         }
     }
 }

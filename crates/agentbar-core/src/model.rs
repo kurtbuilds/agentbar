@@ -67,20 +67,16 @@ pub struct TokenBreakdown {
 }
 
 impl TokenBreakdown {
-    /// Every token, including cache reads. Saturates at `u64::MAX` instead of
-    /// overflowing (parsers reject absurd counts, but sums of many events must
-    /// never panic or wrap to zero).
+    /// Every token, including cache reads. This is the "tokens" metric used
+    /// by the gauge and by charts in Tokens mode, and what tokscale and
+    /// CodexBar count. Saturates at `u64::MAX` instead of overflowing (parsers
+    /// reject absurd counts, but sums of many events must never panic or wrap
+    /// to zero).
     pub fn total(&self) -> u64 {
-        self.metric_tokens().saturating_add(self.cache_read)
-    }
-
-    /// The "tokens" metric used by the gauge and by charts in Tokens mode:
-    /// everything except cache reads, which would otherwise dominate (10–50x).
-    /// Saturating, like [`TokenBreakdown::total`].
-    pub fn metric_tokens(&self) -> u64 {
         self.input
             .saturating_add(self.output)
             .saturating_add(self.reasoning)
+            .saturating_add(self.cache_read)
             .saturating_add(self.cache_write_5m)
             .saturating_add(self.cache_write_1h)
     }
@@ -167,17 +163,15 @@ mod tests {
     }
 
     #[test]
-    fn totals_and_metric() {
+    fn total_includes_cache_reads() {
         let t = tb(1, 2, 3, 100, 4, 5);
         assert_eq!(t.total(), 115);
-        assert_eq!(t.metric_tokens(), 15);
     }
 
     #[test]
     fn arithmetic_saturates_instead_of_overflowing() {
         let t = tb(u64::MAX, 1, 0, u64::MAX, u64::MAX, 0);
         assert_eq!(t.total(), u64::MAX);
-        assert_eq!(t.metric_tokens(), u64::MAX);
         assert!(!t.is_zero());
         let mut sum = t;
         sum += t;

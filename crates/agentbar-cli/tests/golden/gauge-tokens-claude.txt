@@ -1,5 +1,5 @@
 Day:      2026-11-02 Mon
 Mode:     trailing 7 days (mean of active days)
-Today:    44 tokens
-Baseline: 1,219 tokens over 1 day(s): 2026-11-01
-Fill:     3.6%
+Today:    844 tokens
+Baseline: 3,819 tokens over 1 day(s): 2026-11-01
+Fill:     22.1%

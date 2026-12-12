@@ -3,7 +3,7 @@ import SwiftUI
 extension ProjectUsage {
     // Sort keys for the table.
     var costUSD: Double { amount.costUSD }
-    var metricTokens: UInt64 { amount.tokens.metricTokens }
+    var totalTokens: UInt64 { amount.tokens.total }
 }
 
 /// Sortable per-project table with an inline share bar. Uses the global range.
@@ -31,10 +31,10 @@ struct ProjectsTable: View {
         }
         .onChange(of: snapshot.unit, initial: true) { _, unit in
             // Keep the primary sort following the unit when sorting by value.
-            if sortOrder.first?.keyPath == \ProjectUsage.costUSD || sortOrder.first?.keyPath == \ProjectUsage.metricTokens {
+            if sortOrder.first?.keyPath == \ProjectUsage.costUSD || sortOrder.first?.keyPath == \ProjectUsage.totalTokens {
                 sortOrder = [unit == .cost
                     ? KeyPathComparator(\ProjectUsage.costUSD, order: .reverse)
-                    : KeyPathComparator(\ProjectUsage.metricTokens, order: .reverse)]
+                    : KeyPathComparator(\ProjectUsage.totalTokens, order: .reverse)]
             }
         }
     }
@@ -60,8 +60,8 @@ struct ProjectsTable: View {
             }
             .width(min: 70, ideal: 90)
 
-            TableColumn("Tokens", value: \.metricTokens) { row in
-                Text(Fmt.tokens(Double(row.metricTokens)))
+            TableColumn("Tokens", value: \.totalTokens) { row in
+                Text(Fmt.tokens(Double(row.totalTokens)))
                     .monospacedDigit()
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }

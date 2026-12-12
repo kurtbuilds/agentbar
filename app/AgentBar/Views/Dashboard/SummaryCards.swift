@@ -85,16 +85,16 @@ struct SummaryCard<Accessory: View>: View {
     private var primary: String {
         switch unit {
         case .cost: Fmt.usd(amount.costUSD)
-        case .tokens: Fmt.tokens(Double(amount.tokens.metricTokens))
+        case .tokens: Fmt.tokens(Double(amount.tokens.total))
         }
     }
 
     private var secondary: String {
         switch unit {
         case .cost:
-            return "\(Fmt.tokens(Double(amount.tokens.metricTokens))) tokens"
+            return "\(Fmt.tokens(Double(amount.tokens.total))) tokens"
         case .tokens:
-            // Cache reads are excluded from the token metric; show them separately.
+            // Most tokens are cache reads; say how many.
             return "\(Fmt.usd(amount.costUSD)) · \(Fmt.tokens(Double(amount.tokens.cacheRead))) cache reads"
         }
     }

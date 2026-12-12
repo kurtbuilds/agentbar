@@ -23,7 +23,7 @@ fn b() -> DayBoundary {
 }
 
 /// Record usage at `ts` costing `cost` (None = unpriced), with `tokens`
-/// metric tokens plus 1000 cache reads.
+/// input tokens plus 1000 cache reads.
 fn use_at(s: &Store, source: SourceKind, ts: i64, cost: Option<f64>, tokens: u64) {
     let key = format!("k{}", s.event_count(None).unwrap());
     s.upsert_events(&[EventRecord {
@@ -168,7 +168,7 @@ fn fill_laps_past_one() {
 }
 
 #[test]
-fn tokens_metric_excludes_cache_reads_and_unpriced_days_are_zero_in_cost() {
+fn tokens_metric_includes_cache_reads_and_unpriced_days_are_zero_in_cost() {
     let s = Store::open_in_memory().unwrap();
     use_at(&s, SourceKind::Claude, la(ago(1), 12, 0), None, 200);
     use_at(&s, SourceKind::Claude, la(today(), 12, 0), Some(1.0), 100);
@@ -177,9 +177,9 @@ fn tokens_metric_excludes_cache_reads_and_unpriced_days_are_zero_in_cost() {
     assert_eq!(t.mode, GaugeMode::Trailing7d);
     assert_eq!(
         (t.metric, t.today, t.baseline),
-        (Metric::Tokens, 100.0, Some(200.0))
+        (Metric::Tokens, 1100.0, Some(1200.0))
     );
-    assert_eq!(t.fill, 0.5);
+    assert_eq!(t.fill, 1100.0 / 1200.0);
     // Yesterday was entirely unpriced: a zero day in cost mode.
     let c = g(&s, now);
     assert_eq!(c.mode, GaugeMode::TimeOfDay);

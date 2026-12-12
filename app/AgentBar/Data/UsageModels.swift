@@ -55,10 +55,8 @@ struct TokenCounts: Hashable, Sendable {
 
     static let zero = TokenCounts()
 
-    /// Every token, including cache reads.
+    /// Every token, including cache reads: the "tokens" metric used by the gauge and charts.
     var total: UInt64 { input + output + reasoning + cacheRead + cacheWrite5m + cacheWrite1h }
-    /// The "tokens" metric used by the gauge and charts: everything except cache reads.
-    var metricTokens: UInt64 { total - cacheRead }
     var cacheWrite: UInt64 { cacheWrite5m + cacheWrite1h }
 
     static func + (a: TokenCounts, b: TokenCounts) -> TokenCounts {
@@ -87,7 +85,7 @@ struct UsageAmount: Hashable, Sendable {
     func value(_ unit: DisplayUnit) -> Double {
         switch unit {
         case .cost: costUSD
-        case .tokens: Double(tokens.metricTokens)
+        case .tokens: Double(tokens.total)
         }
     }
 

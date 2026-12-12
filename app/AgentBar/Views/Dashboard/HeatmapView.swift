@@ -195,7 +195,7 @@ private struct HeatmapPopover: View {
             if cell.amount.isZero {
                 Text("No usage").font(.caption).foregroundStyle(.secondary)
             } else {
-                Text("\(Fmt.usd(cell.amount.costUSD)) · \(Fmt.tokens(Double(cell.amount.tokens.metricTokens))) tokens")
+                Text("\(Fmt.usd(cell.amount.costUSD)) · \(Fmt.tokens(Double(cell.amount.tokens.total))) tokens")
                     .font(.caption)
                     .monospacedDigit()
                 if cell.amount.unpricedTokens > 0 {

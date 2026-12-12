@@ -10,7 +10,7 @@ pub struct GaugeArgs {
     /// Evaluate at this time instead of now (RFC 3339 or unix ms)
     #[arg(long, value_name = "TIMESTAMP", value_parser = parse_timestamp)]
     at: Option<i64>,
-    /// cost or tokens (tokens exclude cache reads)
+    /// cost or tokens (tokens include cache reads)
     #[arg(long, value_name = "METRIC", default_value = "cost", value_parser = parse_metric)]
     metric: Metric,
     /// Only this source (claude, codex, antigravity)

@@ -412,7 +412,7 @@ actor MockUsageProvider: UsageProvider {
         for (day, a) in byDay(query) where !a.isZero {
             let i = weekdayIndex(day)
             sums[i].cost += a.costUSD
-            sums[i].tokens += Double(a.tokens.metricTokens)
+            sums[i].tokens += Double(a.tokens.total)
             sums[i].days += 1
         }
         return sums.enumerated().map { i, s in

@@ -288,8 +288,8 @@ fn weekday_avg_counts_active_days_only_and_skips_today() {
     assert_eq!(w[0].weekday, 0);
     assert_eq!((w[0].avg_cost_usd, w[0].active_days), (1.0, 1));
     assert_eq!((w[2].avg_cost_usd, w[2].active_days), (4.0, 2));
-    // metric_tokens excludes cache reads: 10 or 20 input per day.
-    assert_eq!(w[2].avg_metric_tokens, 15.0);
+    // Tokens include cache reads: 1010 or 2020 per day.
+    assert_eq!(w[2].avg_metric_tokens, 1515.0);
     assert_eq!((w[4].avg_cost_usd, w[4].active_days), (0.0, 0));
 }
 
@@ -368,7 +368,7 @@ fn projects_group_and_sort() {
             Ev {
                 project: Some("/w/beta/"),
                 session: Some("s3"),
-                input: 1000,
+                input: 5000,
                 ..ev(la(2026, 12, 4, 10, 0), 2.0)
             },
             Ev { ..base },
@@ -495,10 +495,10 @@ fn weekday_avg_active_days_follow_the_metric() {
     let cost = weekday_avg(&s, &overall(), &b, now(), Metric::Cost).unwrap();
     // In $ the unpriced Monday is not active (it would halve the average).
     assert_eq!((cost[0].active_days, cost[0].avg_cost_usd), (1, 4.0));
-    assert_eq!(cost[0].avg_metric_tokens, 10.0);
+    assert_eq!(cost[0].avg_metric_tokens, 1010.0);
     let tokens = weekday_avg(&s, &overall(), &b, now(), Metric::Tokens).unwrap();
     assert_eq!((tokens[0].active_days, tokens[0].avg_cost_usd), (2, 2.0));
-    assert_eq!(tokens[0].avg_metric_tokens, 10.0);
+    assert_eq!(tokens[0].avg_metric_tokens, 1010.0);
     // Same rule as the gauge.
     let a = Amount {
         events: 3,
