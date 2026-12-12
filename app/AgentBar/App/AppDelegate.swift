@@ -395,6 +395,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let window = mainWindow ?? makeMainWindow()
         mainWindow = window
         model.dashboard.isActive = true
+        // The sidebar shows each source's subscription limits.
+        Task { await model.quota.checkIfStale() }
         present(window)
     }
 

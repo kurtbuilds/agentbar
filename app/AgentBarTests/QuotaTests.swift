@@ -167,3 +167,39 @@ struct ClaudeQuotaReaderTests {
         #expect(abs((relaunched.snapshot.claude?.windows.first?.fraction ?? 0) - 0.2) < 1e-9)
     }
 }
+
+struct SidebarTextTests {
+    private let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func gauge(_ fill: Double, mode: BaselineMode = .weekday4w) -> GaugeState {
+        GaugeState(fill: fill, mode: mode, unit: .cost, today: 5, baseline: mode == .timeOfDay ? nil : 6,
+                   baselineDays: [], day: now)
+    }
+
+    @Test func baselineShowsPercentOfUsual() {
+        #expect(SidebarText.baseline(gauge(0.83)) == "83% of usual")
+        #expect(SidebarText.baseline(gauge(0.5, mode: .timeOfDay)) == "No history yet")
+        #expect(SidebarText.baseline(nil) == nil)
+    }
+
+    @Test func limitShowsUsageAndCountdown() {
+        let w = QuotaWindow(source: .claude, label: "5-hour", fraction: 0.42,
+                            resetsAt: now.addingTimeInterval(2 * 3600 + 10 * 60))
+        #expect(SidebarText.limit(w, now: now) == "5-hour limit 42% · resets in 2h 10m")
+        var noReset = w
+        noReset.label = "weekly"
+        noReset.resetsAt = nil
+        #expect(SidebarText.limit(noReset, now: now) == "Weekly limit 42%")
+        #expect(SidebarText.limit(nil, now: now) == nil)
+    }
+
+    @Test func fullestPicksTheSourcesHighestWindow() {
+        let windows = [
+            QuotaWindow(source: .claude, label: "5-hour", fraction: 0.2, resetsAt: nil),
+            QuotaWindow(source: .claude, label: "weekly", fraction: 0.6, resetsAt: nil),
+            QuotaWindow(source: .codex, label: "weekly", fraction: 0.9, resetsAt: nil),
+        ]
+        #expect(SidebarText.fullest(windows, for: .claude)?.label == "weekly")
+        #expect(SidebarText.fullest(windows, for: .antigravity) == nil)
+    }
+}

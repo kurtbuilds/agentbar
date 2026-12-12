@@ -90,6 +90,7 @@ final class AppModel {
             guard unit != oldValue else { return }
             defaults.set(unit.rawValue, forKey: Keys.unit)
             startGaugeLoad()
+            reloadSourceGauges()
             syncDashboard()
         }
     }
@@ -291,6 +292,9 @@ final class AppModel {
     func minuteTick() async {
         minute = Date()
         await reloadGauge(detectDayChange: true)
+        // The sidebar shows each source's limits while the window is open; keep them current
+        // (at most every few minutes, and not at all while the periodic check already runs).
+        if dashboard.isActive { await quota.checkIfStale() }
     }
 
     /// Reloads whatever `reason` can affect.
@@ -377,6 +381,8 @@ final class AppModel {
                 }
                 guard !Task.isCancelled, gen == sourcesGeneration else { return }
                 todayBySource = badges
+                // The sidebar shows each source against its usual day.
+                reloadSourceGauges()
             } catch is CancellationError {
             } catch {
                 if gen == sourcesGeneration { lastError = error.localizedDescription }
@@ -386,8 +392,8 @@ final class AppModel {
         await task.value
     }
 
-    /// Each enabled source's gauge (today vs. its usual day), for the status item's menu.
-    /// Loaded on demand by `reloadSourceGauges()`; the last values stay until then. Sanitized.
+    /// Each enabled source's gauge (today vs. its usual day), for the sidebar and the status item's
+    /// menu. Reloaded with the sources and on demand by `reloadSourceGauges()`. Sanitized.
     private(set) var gaugeBySource: [SourceID: GaugeState] = [:]
     @ObservationIgnored private var sourceGaugesTask: Task<Void, Never>?
 

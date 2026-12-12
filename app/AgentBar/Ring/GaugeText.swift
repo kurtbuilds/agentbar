@@ -155,3 +155,27 @@ enum StatusMenuText {
         return title
     }
 }
+
+/// The caption under each source in the main window's sidebar: today against its usual day, and
+/// its fullest subscription limit with the time until that resets.
+enum SidebarText {
+    /// e.g. "83% of usual", or `nil` with no gauge yet.
+    static func baseline(_ gauge: GaugeState?) -> String? {
+        guard let gauge else { return nil }
+        if gauge.mode == .timeOfDay { return "No history yet" }
+        return "\(Fmt.percent(gauge.fill)) of usual"
+    }
+
+    /// e.g. "5-hour limit 42% · resets in 2h 10m", or `nil` without subscription data.
+    static func limit(_ w: QuotaWindow?, now: Date) -> String? {
+        guard let w else { return nil }
+        var text = "\(w.label.prefix(1).uppercased())\(w.label.dropFirst()) limit \(Fmt.percent(w.fraction))"
+        if let reset = w.resetsAt { text += " · resets in \(StatusMenuText.countdown(to: reset, now: now))" }
+        return text
+    }
+
+    /// The fullest window of `source`, as of `now`.
+    static func fullest(_ windows: [QuotaWindow], for source: SourceID) -> QuotaWindow? {
+        windows.filter { $0.source == source }.max { $0.fraction < $1.fraction }
+    }
+}
