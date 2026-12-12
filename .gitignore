@@ -4,6 +4,7 @@
 /app/build
 /app/*.xcodeproj
 /app/Generated
+/app/Helpers
 /app/AgentBarCore.xcframework
 xcuserdata/
 *.xcuserstate

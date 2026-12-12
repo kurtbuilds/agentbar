@@ -2,6 +2,7 @@
 # Builds the Rust core for the app:
 #   app/AgentBarCore.xcframework   static library + C header + module map (agentbarFFI)
 #   app/Generated/AgentBarCore.swift  UniFFI Swift bindings, compiled into the app target
+#   app/Helpers/agentbar           the `agentbar` CLI, copied into AgentBar.app/Contents/Helpers
 #
 # Usage: scripts/build-xcframework.sh [debug|release]   (default: release)
 set -euo pipefail
@@ -23,6 +24,7 @@ esac
 export CFLAGS_aarch64_apple_darwin="-mmacosx-version-min=26.0"
 rustup target add "$target" >/dev/null 2>&1 || true
 cargo build -p agentbar-ffi --lib --target "$target" ${cargo_flags[@]+"${cargo_flags[@]}"}
+cargo build -p agentbar-cli --target "$target" ${cargo_flags[@]+"${cargo_flags[@]}"}
 lib="$out_dir/libagentbar_ffi.a"
 
 gen="$(mktemp -d)"
@@ -40,4 +42,8 @@ xcodebuild -create-xcframework -library "$lib" -headers "$gen/headers" -output "
 
 mkdir -p app/Generated
 cp "$gen/agentbar.swift" app/Generated/AgentBarCore.swift
-echo "Built $xcf and app/Generated/AgentBarCore.swift ($profile)"
+
+# The CLI ships inside the app (Contents/Helpers/agentbar); the Xcode build copies and signs it.
+mkdir -p app/Helpers
+cp "$out_dir/agentbar" app/Helpers/agentbar
+echo "Built $xcf, app/Generated/AgentBarCore.swift and app/Helpers/agentbar ($profile)"

@@ -25,6 +25,14 @@ targets:
       - path: AgentBar
       # UniFFI bindings, written by scripts/build-xcframework.sh (`just core`).
       - path: Generated
+      # The `agentbar` CLI, from the same script; shipped as Contents/Helpers/agentbar and
+      # signed with the app's identity. Homebrew and `just install` link to it there.
+      - path: Helpers/agentbar
+        buildPhase:
+          copyFiles:
+            destination: wrapper
+            subpath: Contents/Helpers
+        attributes: [CodeSignOnCopy]
     dependencies:
       # The Rust core (static library + agentbarFFI module), from the same script.
       - framework: AgentBarCore.xcframework

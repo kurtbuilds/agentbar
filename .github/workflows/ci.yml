@@ -30,6 +30,8 @@ jobs:
               # The app links the Rust core through the FFI crate.
               - 'crates/agentbar-core/**'
               - 'crates/agentbar-ffi/**'
+              # The CLI is built into the app bundle (Contents/Helpers).
+              - 'crates/agentbar-cli/**'
               - 'Cargo.lock'
               - 'scripts/build-xcframework.sh'
 

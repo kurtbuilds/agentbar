@@ -26,14 +26,20 @@ run *args: (build "Debug")
     -pkill -x AgentBar
     open -n {{derived}}/Build/Products/Debug/AgentBar.app --args -AgentBarOpenWindow YES {{args}}
 
-# Build Release, install AgentBar.app into /Applications and the `agentbar` CLI into ~/.cargo/bin, then launch.
+# Build Release, install AgentBar.app into /Applications, link the `agentbar` CLI inside it
+# onto PATH (Homebrew's bin, as the cask does), then launch.
 install: (build "Release")
-    -pkill -x AgentBar
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pkill -x AgentBar || true
     rm -rf /Applications/AgentBar.app
     ditto {{derived}}/Build/Products/Release/AgentBar.app /Applications/AgentBar.app
-    cargo install --quiet --locked --path crates/agentbar-cli
+    bin="$(brew --prefix 2>/dev/null || echo /usr/local)/bin"
+    ln -sf /Applications/AgentBar.app/Contents/Helpers/agentbar "$bin/agentbar"
+    # Earlier installs used `cargo install`; that copy would shadow the link.
+    rm -f "${CARGO_HOME:-$HOME/.cargo}/bin/agentbar"
     open /Applications/AgentBar.app
-    @echo "Installed /Applications/AgentBar.app and $(command -v agentbar)"
+    echo "Installed /Applications/AgentBar.app and linked $bin/agentbar"
 
 # Run the Rust and app test suites.
 test: gen

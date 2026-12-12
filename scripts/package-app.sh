@@ -62,7 +62,6 @@ if [[ -n "$profile" && "$identity" == "-" ]]; then
   echo "--profile needs a Developer ID --identity" >&2; exit 2
 fi
 
-target=aarch64-apple-darwin
 derived=app/build
 app="$dist/AgentBar.app"
 zip="$dist/AgentBar-$version.zip"
@@ -100,14 +99,12 @@ if [[ -n "$profile" ]]; then
 fi
 
 echo "==> Rust core and CLI"
+# Also builds the CLI into app/Helpers, which the Xcode build copies to Contents/Helpers.
 scripts/build-xcframework.sh release
-CFLAGS_aarch64_apple_darwin="-mmacosx-version-min=26.0" \
-  cargo build -q --release --locked -p agentbar-cli --target "$target"
-cli="${CARGO_TARGET_DIR:-target}/$target/release/agentbar"
 
 echo "==> AgentBar.app $version ($build), updates $updates"
 (cd app && xcodegen generate --quiet)
-# Unsigned here; signed below, inside-out, once the CLI is in the bundle.
+# Unsigned here (the CLI included); signed below, inside-out.
 xcodebuild -project app/AgentBar.xcodeproj -scheme AgentBar -configuration Release \
   -destination 'platform=macOS' -derivedDataPath "$derived" -quiet build \
   CODE_SIGNING_ALLOWED=NO PRODUCT_BUNDLE_IDENTIFIER="$bundle_id" \
@@ -116,8 +113,6 @@ xcodebuild -project app/AgentBar.xcodeproj -scheme AgentBar -configuration Relea
 rm -rf "$dist"
 mkdir -p "$dist"
 ditto "$derived/Build/Products/Release/AgentBar.app" "$app"
-mkdir -p "$app/Contents/Helpers"
-cp "$cli" "$app/Contents/Helpers/agentbar"
 [[ -n "$profile" ]] && cp "$profile" "$app/Contents/embedded.provisionprofile"
 
 echo "==> Signing as $identity"
